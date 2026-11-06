@@ -438,6 +438,23 @@ class RCNHarmonizer(BaseHarmonizer):
         "link":     ["link", "LINK"],
     }
 
+class RCN2026Harmonizer(BaseHarmonizer):
+    LAYER_NAME = "Dzialki (RCN)"
+    GEOM_TYPE = "Polygon"
+    UNIQUE_FIELD = "tran_lokalny_id_iip"
+
+    TARGET_SCHEMA = [
+        ("serwis_rcn",    QVariant.String),
+        ("teryt",  QVariant.String),
+        ("tran_lokalny_id_iip",      QVariant.String),
+    ]
+
+    FIELD_VARIANTS = {
+        "serwis_rcn":   ["serwis_rcn", "SERWIS_RCN", "serwisRCN"],
+        "teryt": ["teryt", "TERYT"],
+        "tran_lokalny_id_iip":     ["tran_lokalny_id_iip", "TRAN_LOKALNY_ID_IIP"],
+    }
+
 class BDOT500BudHarmonizer(BaseHarmonizer):
     LAYER_NAME = "Budynki i obiekty towarzyszące"
     GEOM_TYPE = "Polygon"

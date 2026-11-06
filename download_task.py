@@ -63,8 +63,12 @@ class DownloadTask(QgsTask):
             self.client = EGIBClientBudynki()
         elif "(RCN)" in data_type:
             self.client = RCNClient(obj_layer=data_type.split(" ")[0])
-        elif "adresy (PRG)" in data_type or "ulice (PRG)" in data_type or "place (PRG)" in data_type:
-            self.client = PRGClientAdresy(obj_layer=data_type.split(" ")[0])
+        elif "A07_Punkty_adresowe" in data_type or "A08_Ulice" in data_type or "(PRG)" in data_type:
+            QgsMessageLog.logMessage(
+                            f"[DownloadTask] PRGClientAdres: {data_type}",
+                            LOG_TAG, Qgis.MessageLevel.Warning,
+                        )
+            self.client = PRGClientAdresy(obj_layer=data_type.split(" ")[0], obj_field="GEOMERTIA")
         elif "(PRG_" in data_type:
             self.client = PRGClientAdmin(obj_layer=data_type.split(" ")[0])
         elif "(PRNG)" in data_type:
@@ -339,7 +343,7 @@ class DownloadTask(QgsTask):
                         elem = prop.toElement()
                         name = elem.localName() or elem.tagName().split(":")[-1]
 
-                        if name in ("geom", "msGeometry", "geometry"):
+                        if name in ("geom", "msGeometry", "geometry", "GEOMETRIA"):
                             geom_child = elem.firstChild()
                             while not geom_child.isNull():
                                 if geom_child.nodeType() == QDomNode.NodeType.ElementNode:

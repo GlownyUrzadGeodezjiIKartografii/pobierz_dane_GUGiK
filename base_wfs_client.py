@@ -71,6 +71,7 @@ class BaseWFSClient:
     layer_name: str = ""
     id_field: str = ""
     geom_field: str = "geom"
+    wfs2: bool = False
 
     def __init__(self):
         self.session = _make_session()
@@ -132,7 +133,7 @@ class BaseWFSClient:
             "service": "WFS",
             "version": "2.0.0",
             "request": "GetFeature",
-            "typenames": self.layer_name,
+            "typeNames": self.layer_name,
             "startIndex": "0",
             "count": "100",
             "filter": filter_xml.strip(),
@@ -184,14 +185,19 @@ class BaseWFSClient:
     def build_bbox_filter(self, xmin: float, ymin: float,
                           xmax: float, ymax: float) -> str:
         """Buduje filtr BBOX w EPSG:2180."""
-        xmin, ymin = round(xmin, 2), round(ymin, 2)
-        xmax, ymax = round(xmax, 2), round(ymax, 2)
+        if self.wfs2:
+            xmin, ymin = round(xmin, 2), round(ymin, 2)
+            xmax, ymax = round(xmax, 2), round(ymax, 2)
+        else:
+            xmin, ymin = round(xmin, 2), round(ymin, 2)
+            xmax, ymax = round(xmax, 2), round(ymax, 2)
+
         return (
             f'<fes:Filter xmlns:fes="http://www.opengis.net/fes/2.0"'
             f' xmlns:gml="http://www.opengis.net/gml/3.2">'
             f'<fes:BBOX>'
             f'<fes:ValueReference>{self.geom_field}</fes:ValueReference>'
-            f'<gml:Envelope srsName="EPSG:2180">'
+            f'<gml:Envelope srsName="urn:ogc:def:crs:EPSG::2180">'
             f'<gml:lowerCorner>{ymin} {xmin}</gml:lowerCorner>'
             f'<gml:upperCorner>{ymax} {xmax}</gml:upperCorner>'
             f'</gml:Envelope>'
@@ -381,12 +387,19 @@ class RCNClient(BaseWFSClient):
 
 class PRGClientAdresy(BaseWFSClient):
     """Klient dla usługi PRG - Adresy i Ulice."""
-    url = "https://mapy.geoportal.gov.pl/wss/ext/KrajowaIntegracjaNumeracjiAdresowej"
+    # url = "https://mapy.geoportal.gov.pl/wss/ext/wfs/KrajowaIntegracjaNumeracjiAdresowej"
+    url = "https://mapy.geoportal.gov.pl/wss/ext/wfs/KrajowaIntegracjaNumeracjiAdresowej/adresyUlice/wfs"
 
-    id_field = "simc"
-    def __init__(self, obj_layer: str = "place"):
+    # id_field = "simc"
+    id_field = "ID_IIP"
+    geom_field = "GEOMETRIA"
+    wfs2 = True
+
+    def __init__(self, obj_layer: str = "A08_Ulice", obj_field: str = "GEOMETRIA"):
         super().__init__()
-        self.layer_name = f"ms:prg-{obj_layer}"
+        self.layer_name = f"adresyUlice:{obj_layer}"
+        self.geom_field = obj_field
+        self.wfs2 = True
 
 class PRGClientAdmin(BaseWFSClient):
     """Klient dla usługi PRG - Granice administracyjne."""

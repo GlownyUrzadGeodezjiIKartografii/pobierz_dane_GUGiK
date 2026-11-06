@@ -19,7 +19,7 @@ import zipfile
 import re
 import tempfile
 
-from .base_wfs_client import EGIBClientBudynki, RCNClient, WFSClient, PRGClientAdresy, PRGClientAdmin
+from .base_wfs_client import EGIBClientBudynki, RCNClient, WFSClient, PRGClientAdresy, PRGClientAdmin, PRNGClient
 from .geoparquet_download_task import GeoparquetDownloadTask
 from .download_task import CheckHitsTask, DownloadTask
 from .prg_client import PRGClient
@@ -222,7 +222,7 @@ class PD_GUGiKDockWidget(QtWidgets.QDockWidget, FORM_CLASS):
         # (setupUi mógł wypełnić je z .ui), w przeciwnym razie dodaj ręcznie
         if self.cmbObjType.count() == 0:
             for label in ["dzialki (EGIB)", "budynki (EGIB)",
-                          "dzialki (RCN)", "budynki (RCN)", "lokale (RCN)", "adresy (PRG)"]:
+                          "dzialki (RCN)", "budynki (RCN)", "lokale (RCN)", "A07_Punkty_adresowe (PRG)", "A08_Ulice (PRG)"]:
                 self.cmbObjType.addItem(label)
 
         # Usuń stare wpisy skorowidzowe (gdyby były w .ui) – zachowaj tylko EGiB/RCN
@@ -906,8 +906,14 @@ class PD_GUGiKDockWidget(QtWidgets.QDockWidget, FORM_CLASS):
                 attr_filter_value = "bud_id_budynku"
             else:
                 attr_filter_value = "lok_id_lokalu"
-        elif "adresy (PRG)" in obj_type or "ulice (PRG)" in obj_type or "place (PRG)" in obj_type :
-            obj_layer = obj_type.split(" ")[0]
+        elif "A07_Punkty_adresowe" in obj_type or "A08_Ulice" in obj_type or "(PRG)" in obj_type:
+            if "A07" in obj_type or "adresy" in obj_type.lower():
+                obj_layer = "A07_Punkty_adresowe"
+            elif "A08" in obj_type or "ulice" in obj_type.lower():
+                obj_layer = "A08_Ulice"
+            else:
+                obj_layer = obj_type.split(" ")[0]
+                
             client = PRGClientAdresy(obj_layer=obj_layer)
             attr_filter_value = "teryt"
         elif "(PRG_" in obj_type:
@@ -917,7 +923,7 @@ class PD_GUGiKDockWidget(QtWidgets.QDockWidget, FORM_CLASS):
             attr_filter_value = "IIP_IDENTY"
         elif "(PRNG)" in obj_type:
             obj_layer = obj_type.split(" ")[0]
-            client = PRGClientAdresy(obj_layer=obj_layer)
+            client = PRNGClient(obj_layer=obj_layer) # !!!
             attr_filter_value = "IDIIP"
         else:
             return
@@ -1139,7 +1145,18 @@ class PD_GUGiKDockWidget(QtWidgets.QDockWidget, FORM_CLASS):
             self._run_skorowidz(geom)
             return
 
-        client = WFSClient()
+        #  Dynamiczny dobór klienta WFS zamiast sztywnego WFSClient()
+        obj_type = self.cmbObjType.currentText()
+        if "PRG" in obj_type or "A07_" in obj_type or "A08_" in obj_type:
+            clean_layer = obj_type.split(" ")[0]
+            client = PRGClientAdresy(obj_layer=clean_layer, obj_field="GEOMETRIA")
+        elif "budynki (EGIB)" in obj_type:
+            client = EGIBClientBudynki()
+        elif "(RCN)" in obj_type:
+            client = RCNClient(obj_layer=obj_type.split(" ")[0])
+        else:
+            client = WFSClient()    
+
         filter_xml = client.build_spatial_filter(geom.asWkt())
 
         # Bezpośrednio rozpoczynamy pobieranie - hits jest niewiarygodny dla przestrzeni
@@ -1187,7 +1204,17 @@ class PD_GUGiKDockWidget(QtWidgets.QDockWidget, FORM_CLASS):
         )
 
         # Iterate through features and download parcels
-        client = WFSClient()
+        #  Dynamiczny dobór klienta WFS zamiast sztywnego WFSClient()
+        obj_type = self.cmbObjType.currentText()
+        if "PRG" in obj_type or "A07_" in obj_type or "A08_" in obj_type:
+            clean_layer = obj_type.split(" ")[0]
+            client = PRGClientAdresy(obj_layer=clean_layer, obj_field="GEOMETRIA")
+        elif "budynki (EGIB)" in obj_type:
+            client = EGIBClientBudynki()
+        elif "(RCN)" in obj_type:
+            client = RCNClient(obj_layer=obj_type.split(" ")[0])
+        else:
+            client = WFSClient()    
         canvas_crs = self.canvas.mapSettings().destinationCrs()
         target_crs = QgsCoordinateReferenceSystem("EPSG:2180")
 
@@ -1561,14 +1588,104 @@ class PD_GUGiKDockWidget(QtWidgets.QDockWidget, FORM_CLASS):
         self.reset_ui()
         self.show_info(f"Pobrano {len(features_data)} obiektów.")
 
+    def _write_features_to_layer(self, features_data, trg_layer, geom_type,
+                             unique_field, style_name=None):
+        """Zapisuje obiekty do warstwy pamięciowej (tworzy ją, jeśli nie istnieje)."""
+        if not features_data:
+            return
+
+        existing_ids = set()
+        layers = QgsProject.instance().mapLayersByName(trg_layer)
+
+        if layers:
+            vl = layers[0]
+            pr = vl.dataProvider()
+            if unique_field not in ["simc"]:
+                idx = vl.fields().indexOf(unique_field)
+                if idx != -1:
+                    existing_ids = set(f.attribute(unique_field) for f in vl.getFeatures())
+        else:
+            vl = QgsVectorLayer(f"{geom_type}?crs=epsg:2180", trg_layer, "memory")
+            pr = vl.dataProvider()
+
+            sample_attrs = features_data[0]['attrs']
+            pr.addAttributes([QgsField(k, QVariant.String) for k in sample_attrs.keys()])
+            vl.updateFields()
+
+            if self.chk_load_style.isChecked():
+                name = (style_name or trg_layer.split("-")[-1]).lower()
+                style_path = os.path.join(os.path.dirname(__file__), 'data', f'{name}.qml')
+                if os.path.exists(style_path):
+                    vl.loadNamedStyle(style_path)
+
+            QgsProject.instance().addMapLayer(vl)
+
+        is_multi = QgsWkbTypes.isMultiType(vl.wkbType())
+
+        qgs_features = []
+        for fd in features_data:
+            feat_id = fd['attrs'].get(unique_field)
+            if unique_field not in ["simc"] and feat_id in existing_ids:
+                continue
+
+            g = QgsGeometry.fromWkt(fd['geom'])
+            if g.isNull() or g.isEmpty():
+                continue
+            # memory provider jest wrażliwy na single/multi – ujednolicamy
+            if is_multi and not g.isMultipart():
+                g.convertToMultiType()
+
+            feat = QgsFeature()
+            feat.setFields(vl.fields())
+            feat.setGeometry(g)
+            feat.setAttributes([fd['attrs'].get(f.name()) for f in vl.fields()])
+            qgs_features.append(feat)
+            existing_ids.add(feat_id)
+
+        if qgs_features:
+            pr.addFeatures(qgs_features)
+            vl.updateExtents()
+            vl.triggerRepaint()
+
+    def _split_by_geometry_type(self, features_data):
+        """Zwraca {'line': [...], 'polygon': [...]} na podstawie WKT."""
+        result = {'line': [], 'polygon': []}
+        for fd in features_data:
+            g = QgsGeometry.fromWkt(fd['geom'])
+            if g.isNull() or g.isEmpty():
+                continue
+            gtype = QgsWkbTypes.geometryType(g.wkbType())  # działa też dla krzywych
+            if gtype == QgsWkbTypes.PolygonGeometry:
+                result['polygon'].append(fd)
+            elif gtype == QgsWkbTypes.LineGeometry:
+                result['line'].append(fd)
+            else:
+                QgsMessageLog.logMessage(
+                    f"[UI] A08_Ulice: pominięto nieobsługiwany typ geometrii {g.wkbType()}",
+                    "PD_GUGiK", Qgis.MessageLevel.Warning)
+        return result
+
     def create_layer(self, features_data):
         if not features_data:
             return
+
+        obj_text = self.cmbObjType.currentText()
+        
         existing_ids = set()
 
         trg_layer = "Dzialki"
         unique_field = 'ID_DZIALKI'
         geom_type = "Polygon"
+
+        if "A08_Ulice" in obj_text or "ulice (PRG)" in obj_text:
+            parts = self._split_by_geometry_type(features_data)
+            self._write_features_to_layer(
+                parts['line'], "A08_Ulice_linie", "MultiLineString",
+                unique_field='ID_IIP', style_name="a08_ulice")
+            self._write_features_to_layer(
+                parts['polygon'], "A08_Ulice_poligony", "MultiPolygon",
+                unique_field='ID_IIP', style_name="a08_ulice_poligony")
+            return
 
 
         if self.cmbObjType.currentText() == "budynki (EGIB)":
@@ -1584,17 +1701,16 @@ class PD_GUGiKDockWidget(QtWidgets.QDockWidget, FORM_CLASS):
             unique_field = 'tran_lokalny_id_iip'
             trg_layer = "Lokale_RCN"
             geom_type = "Point"
-        elif self.cmbObjType.currentText() == "adresy (PRG)":
-            unique_field = 'simc'
-            trg_layer = "adresy_PRG"
+        elif "A07_Punkty_adresowe" in self.cmbObjType.currentText() or "adresy (PRG)" in self.cmbObjType.currentText():
+            unique_field = 'ID_IIP'  # lub 'teryt' / 'sym_pna' w zależności od widoku GML
+            trg_layer = "A07_Punkty_adresowe"
             geom_type = "Point"
-        elif self.cmbObjType.currentText() == "ulice (PRG)":
-            unique_field = 'simc'
-            trg_layer = "ulice_PRG"
+        elif "A08_Ulice" in self.cmbObjType.currentText() or "ulice (PRG)" in self.cmbObjType.currentText():
+            unique_field = 'ID_IIP'
+            trg_layer = "A08_Ulice"
             geom_type = "MultiLineString"
-        elif self.cmbObjType.currentText() == "place (PRG)":
-            unique_field = 'simc'
-            trg_layer = "place_PRG"
+            # geom_type = "Polygon"
+
         elif "(PRG_" in self.cmbObjType.currentText():
             if "_A)" in self.cmbObjType.currentText():
                 unique_field = 'JPT_KOD_JE'
@@ -1631,60 +1747,8 @@ class PD_GUGiKDockWidget(QtWidgets.QDockWidget, FORM_CLASS):
 
         # self.show_info(f"Current Objtype: {self.cmbObjType.currentText()}")
 
-        layers = QgsProject.instance().mapLayersByName(trg_layer)
-
-        # Check if layer "Dzialki" already exists
+        self._write_features_to_layer(features_data, trg_layer, geom_type, unique_field)        
         
-        if layers:
-            vl = layers[0]
-            pr = vl.dataProvider()
-
-            if unique_field not in ["simc"]:
-            
-                idx = vl.fields().indexOf(unique_field)
-                if idx != -1:
-                    # Pobieramy tylko wartości z jednej kolumny dla szybkości
-                    existing_ids = set(f.attribute(unique_field) for f in vl.getFeatures())
-        else:
-            # Create memory layer
-            vl = QgsVectorLayer(f"{geom_type}?crs=epsg:2180", trg_layer, "memory")
-            pr = vl.dataProvider()
-            
-            # Define fields based on first feature
-            sample_attrs = features_data[0]['attrs']
-            fields = [QgsField(k, QVariant.String) for k in sample_attrs.keys()]
-            pr.addAttributes(fields)
-            vl.updateFields()
-            
-            if self.chk_load_style.isChecked():
-                if "-" in trg_layer:
-                    trg_layer = trg_layer.split("-")[-1]
-                style_path = os.path.join(os.path.dirname(__file__), 'data', f'{trg_layer.lower()}.qml')
-                if os.path.exists(style_path):
-                     vl.loadNamedStyle(style_path)
-
-            QgsProject.instance().addMapLayer(vl)
-        
-        qgs_features = []
-        for fd in features_data:
-
-            feat_id = fd['attrs'].get(unique_field)
-            if unique_field not in ["simc"]:
-                if feat_id in existing_ids:
-                    continue
-
-            feat = QgsFeature()
-            feat.setFields(vl.fields())
-            feat.setGeometry(QgsGeometry.fromWkt(fd['geom']))
-            feat.setAttributes([fd['attrs'].get(f.name()) for f in vl.fields()])
-            qgs_features.append(feat)
-
-            existing_ids.add(feat_id)
-            
-        if qgs_features:
-            pr.addFeatures(qgs_features)
-            vl.updateExtents()
-            vl.triggerRepaint()
 
     def cancel_download(self):
         self.download_stopped = True

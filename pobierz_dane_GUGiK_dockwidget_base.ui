@@ -104,17 +104,12 @@
         </item>
         <item>
          <property name="text">
-          <string>adresy (PRG)</string>
+          <string>A07_Punkty_adresowe (PRG)</string>
          </property>
         </item>
         <item>
          <property name="text">
-          <string>ulice (PRG)</string>
-         </property>
-        </item>
-        <item>
-         <property name="text">
-          <string>place (PRG)</string>
+          <string>A08_Ulice (PRG)</string>
          </property>
         </item>
         <item>

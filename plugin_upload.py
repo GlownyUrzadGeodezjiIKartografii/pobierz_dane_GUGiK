@@ -12,6 +12,8 @@ from optparse import OptionParser
 
 standard_library.install_aliases()
 
+defusedxml.xmlrpc.monkey_patch()
+
 # Configuration
 PROTOCOL = 'https'
 SERVER = 'plugins.qgis.org'
