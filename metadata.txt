@@ -4,10 +4,11 @@
 
 [general]
 name=Pobierz dane GUGiK
-qgisMinimumVersion=3.22
-qgisMaximumVersion=3.99
-description=Wtyczka do pobierania obiektów z usługi zbiorczej WFS EGIB. Plugin for downloading features from the EGiB collective WFS service.
-version=1.2.13
+qgisMinimumVersion=3.30
+qgisMaximumVersion=4.99
+supportsQt6=True
+description=Pobieranie danych z usług GUGiK: EGiB, RCN, PRG, PRNG, pliki ze skorowidzów (ortofotomapa, LIDAR, NMT/NMPT) i powiatowe WFS z EZiUDP. Download data from Polish GUGiK services (cadastre, real estate prices, boundaries, place names, sheet indexes).
+version=1.9.19.1
 author=Główny Urząd Geodezji i Kartografii (GUGiK) - Łukasz Świątek
 email=uslugi.iip@gugik.gov.pl
 
@@ -23,51 +24,20 @@ repository=https://github.com/GlownyUrzadGeodezjiIKartografii/pobierz_dane_GUGiK
 
 # Recommended items:
 
-hasProcessingProvider=no
+hasProcessingProvider=yes
 # Uncomment the following line and add your changelog:
 changelog=
-	1.2.13
-	Poprawka pobierania Ulic PRG, dane są dzielne na obiekty liniowe i powierzchniowe
-	1.2.12
-	Aktualizacja adresu usługi WFS PRG dla punktów adresowych i ulic
-	1.2.10
-	Drobne poprawki bezpieczeństwa
-	1.2
-	Poprawiono:
-		- mechanizm pobierania obiektów dla warstw poligonowych
-		- style qml dla poszczególnych warstw
-	Dodano obsługę pobierania:
-		- PRG między innymi: adresy, ulice, place
-		- PRNG
-			* O1_UrzedoweNazwyObiektowFizjograficznych (PRNG)
-			* O2_ZestandaryzowaneNazwyObiektowFizjograficznych (PRNG)
-			* O3_PozostaleNazwyObiektowFizjograficznych (PRNG)
-			* M1_UrzedoweNazwyMiejscowosci (PRNG)
-			* M2_PozostaleNazwyMiejscowosci (PRNG)
-		- Dane ze skorowidzów:
-			* ortofotomapy
-			* prawdziwej ortofotomapy
-			* LIDAR (KRON86, EVRF2007)
-			* NMT (KRON86, EVRF2007)
-			* NMPT (KRON86, EVRF2007)
-		- Danych z powiatowych usług WFS zgłoszonych do EZiUDP
-	1.1
-	Dodano:
-		- obsługę pobierania budynków (EGIB), dzialek (RCN), budynków (RCN), lokali(RCN)
-		- nowa metoda pobieranie danych z OPENDATA w przypadku całej polski, województwa
-		- wybór metody pobierania pomiedzy opendata i wfs dla powiatu
-		- poprawa obłsugi enklaw w obiektach PRG
-	Poprawiono:
-		- działenie wtyczki dla wersji QGIS z biblioteką urllib3 < 1.26.0
-    1.0 Pierwsze publiczne wydanie wtyczki
-          - Dodano możliwość pobierania działek po przez:
-		* Wybranie obszaru administracyjnego (województwa, powiaty, gminy, obręby)
-			> W Przypadku województw i powiatów sugerowane jest pobieranie paczek z modułu Pobierz dane w geoportalu krajowym (https://mapy.geoportal.gov.pl/imapnext/imap/index.html?moduleId=modulPD)
-		* Identyfikator działki lub listę indentyfikatorów działek rozdzielonych znakiem nowej linii
-		* Wskazanie zasięgu w oknie mapy
-		* Wskazanie warstwy poligonowej (powyżej 100 wierzchołków pojedynczego obiektu wykorzystywany jest zasięg obiektu)
-		* Zakres aktualnego widoku mapy
-		* Wskazanie nazwy obrębu oraz numeru działki
+	1.9.19 – nowa wersja wtyczki (zmiany od 1.3.0):
+	- nowy panel w trzech krokach: co pobrać → skąd → jak zapisać; wszystkie pobierania w tle, z anulowaniem i ponawianiem nieudanych zapytań
+	- zakres: jednostka (z aktualną listą obrębów z ULDK), widok mapy, prostokąt, dowolny wielokąt, warstwa, lista ID, obręb i numer działki
+	- pobieranie kaflami – bez luk w danych; obiekty pojawiają się na mapie w trakcie pobierania
+	- usługi powiatowe (EZiUDP) w tych samych krokach, także użytki gruntowe i kontury klasyfikacyjne EGiB
+	- skorowidze na mapie: wybór arkuszy kliknięciem, filtry rocznika i typu, rozmiar plików
+	- zapis do warstw tymczasowych lub GeoPackage, grupa GUGiK, prefiks nazw, osobne warstwy, metadane pobrania
+	- algorytmy Processing: TERYT, zasięg warstwy, lista ID
+	- interfejs po polsku i angielsku; proxy z ustawień QGIS
+	- wymaga QGIS 3.40 LTR lub nowszego, pełna zgodność z QGIS 4
+	Pełna historia zmian: https://github.com/GlownyUrzadGeodezjiIKartografii/pobierz_dane_GUGiK#historia-zmian
 
 # Tags are comma separated with spaces allowed
 tags=python,egib,gugik,wfs,pobieranie,pobieracz,uldk,powiat,download,kataster

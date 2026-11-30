@@ -2,24 +2,27 @@
 """
 Harmonizator schematów dla danych pobieranych z powiatowych usług WFS.
 
+Stan obecny: okno EZiUDP używa stąd tylko nazwy warstwy (LAYER_NAME) i stylu
+(STYLE); pola zostają takie jak w usłudze źródłowej. Mapowanie na wspólny
+schemat (harmonize) jest gotowe, ale nie jest włączone. Zapis warstw: core.layers.
+
 Zmiany względem poprzedniej wersji:
   - BdsogHarmonizer zastąpiony dwoma wyspecjalizowanymi klasami:
       BdsogPoziomHarmonizer  → warstwa "Osnowa_pozioma"
       BdsogWysokHarmonizer   → warstwa "Osnowa_wysokosciowa"
   - Schemat oparty na rzeczywistych polach z geoportal2/BDSOG.
-  - SWAP_XY=False – parser GML w download_task.py już zamienia kolejność
+  - SWAP_XY=False – parser GML (core/gml.py) już ustawia kolejność osi
     N-first (Y,X) na E,N (X,Y) przy tworzeniu QgsPointXY.
 """
 from typing import Optional
-import os 
 
 from qgis.core import (
     QgsFeature, QgsField, QgsFields, QgsGeometry,
-    QgsVectorLayer, QgsProject,
+    QgsProject,
     QgsCoordinateReferenceSystem, QgsCoordinateTransform,
     QgsMessageLog, Qgis,
 )
-from qgis.PyQt.QtCore import QVariant
+from .qt_compat import FIELD_STRING, FIELD_DOUBLE, FIELD_INTEGER_TYPES
 
 LOG_TAG = "PD_GUGiK"
 TARGET_CRS = "EPSG:2180"
@@ -39,9 +42,9 @@ def _layer_name_to_harmonizer_key(layer_name: str, zbior: str = "bdsog") -> str:
         if "budynki" in norm:
             return "egib_bud"
         if "dzialki" in norm:
-                return "egib_dzi"
+            return "egib_dzi"
         if "punkty" in norm:
-                return "egib_pkt"
+            return "egib_pkt"
 
 
 def _coerce(value, qvariant_type: int):
@@ -57,13 +60,12 @@ def _coerce(value, qvariant_type: int):
     s = str(value).strip()
     if s == "" or s.lower() == "null":
         return None
-    if qvariant_type == QVariant.Double:
+    if qvariant_type == FIELD_DOUBLE:
         try:
             return float(s.replace(",", "."))
         except (ValueError, TypeError):
             return None
-    if qvariant_type in (QVariant.Int, QVariant.LongLong,
-                         QVariant.UInt, QVariant.ULongLong):
+    if qvariant_type in FIELD_INTEGER_TYPES:
         try:
             return int(float(s.replace(",", ".")))
         except (ValueError, TypeError):
@@ -77,13 +79,15 @@ class BaseHarmonizer:
 
     Podklasy ustawiają:
         LAYER_NAME    – nazwa warstwy QGIS
+        STYLE         – nazwa stylu QML z data/ (domyślnie LAYER_NAME)
         GEOM_TYPE     – typ geometrii ("Point", "MultiLineString" itp.)
-        TARGET_SCHEMA – lista (nazwa_pola, QVariant.Type)
+        TARGET_SCHEMA – lista (nazwa_pola, typ pola z qt_compat)
         FIELD_VARIANTS – {pole_docelowe: [możliwe_nazwy_źródłowe]}
         UNIQUE_FIELD  – pole do deduplikacji lub None
     """
 
     LAYER_NAME: str = "Dane_WFS"
+    STYLE: Optional[str] = None
     GEOM_TYPE: str = "Point"
     TARGET_SCHEMA: list = []
     FIELD_VARIANTS: dict = {}
@@ -151,85 +155,6 @@ class BaseHarmonizer:
 
         return harmonized
 
-    def get_or_create_layer(
-        self,
-        layer_name: Optional[str] = None,
-        load_style: bool = True,
-        plugin_dir: str = "",
-        ) -> QgsVectorLayer:
-        """
-        Zwraca istniejącą warstwę o podanej nazwie lub tworzy nową.
- 
-        :param layer_name:  nazwa warstwy (domyślnie LAYER_NAME klasy)
-        :param load_style:  czy próbować załadować styl QML z katalogu data/
-        :param plugin_dir:  ścieżka do katalogu wtyczki (potrzebna do znalezienia QML)
-        """
-        name = layer_name or self.LAYER_NAME
-        existing = QgsProject.instance().mapLayersByName(name)
-        if existing:
-            return existing[0]
- 
-        vl = QgsVectorLayer(f"{self.GEOM_TYPE}?crs={TARGET_CRS}", name, "memory")
-        pr = vl.dataProvider()
-        pr.addAttributes(self.build_target_fields().toList())
-        vl.updateFields()
-
-        QgsMessageLog.logMessage(
-                    f"[Harmonizer] Layer name: {self.LAYER_NAME.lower()}",
-                    LOG_TAG, Qgis.MessageLevel.Info,
-                )
- 
-        # Załaduj styl QML jeśli dostępny – szukamy po bazowej nazwie klasy
-        # (np. "Osnowa_pozioma" dla BdsogPoziomHarmonizer, bez sufiksu _TERYT)
-        if load_style and plugin_dir:
-            # Użyj bazowej nazwy klasy, nie nazwy z TERYT-em na końcu
-            style_base = self.LAYER_NAME.lower()
-            
-            style_path = os.path.join(plugin_dir, "data", f"{style_base}.qml")
-            if os.path.exists(style_path):
-                vl.loadNamedStyle(style_path)
-                QgsMessageLog.logMessage(
-                    f"[Harmonizer] Załadowano styl: {style_path}",
-                    LOG_TAG, Qgis.MessageLevel.Info,
-                )
- 
-        QgsProject.instance().addMapLayer(vl)
-        return vl
-
-    def add_to_layer(
-        self,
-        features: list,
-        layer_name: Optional[str] = None,
-        load_style: bool = True,
-        plugin_dir: str = "",
-        ) -> int:
-        if not features:
-            return 0
-        vl = self.get_or_create_layer(layer_name, load_style, plugin_dir)
-        pr = vl.dataProvider()
-
-        existing_ids: set = set()
-        if self.UNIQUE_FIELD:
-            idx = vl.fields().indexOf(self.UNIQUE_FIELD)
-            if idx >= 0:
-                existing_ids = {f.attribute(self.UNIQUE_FIELD) for f in vl.getFeatures()}
-
-        to_add = []
-        for feat in features:
-            if self.UNIQUE_FIELD:
-                uid = feat.attribute(self.UNIQUE_FIELD)
-                if uid in existing_ids:
-                    continue
-                existing_ids.add(uid)
-            to_add.append(feat)
-
-        if to_add:
-            pr.addFeatures(to_add)
-            vl.updateExtents()
-            vl.triggerRepaint()
-
-        return len(to_add)
-
     def _detect_mapping(self, source_keys: list) -> dict:
         def normalize(s: str) -> str:
             return s.split(":")[-1].lower().replace("_", "").replace("-", "")
@@ -278,17 +203,17 @@ class BdsogPoziomHarmonizer(BaseHarmonizer):
     UNIQUE_FIELD = "nr_punktu"
 
     TARGET_SCHEMA = [
-        ("nr_punktu",          QVariant.String),
-        ("rodzaj_osnowy",      QVariant.String),
-        ("x2000",              QVariant.Double),
-        ("y2000",              QVariant.Double),
-        ("strefa2000",         QVariant.String),
-        ("mp",                 QVariant.String),
-        ("typ_stabilizacji",   QVariant.String),
-        ("stan_znaku",         QVariant.String),
-        ("opis_topograficzny", QVariant.String),
-        ("teryt_powiatu",      QVariant.String),
-        ("zrodlo_wfs",         QVariant.String),
+        ("nr_punktu",          FIELD_STRING),
+        ("rodzaj_osnowy",      FIELD_STRING),
+        ("x2000",              FIELD_DOUBLE),
+        ("y2000",              FIELD_DOUBLE),
+        ("strefa2000",         FIELD_STRING),
+        ("mp",                 FIELD_STRING),
+        ("typ_stabilizacji",   FIELD_STRING),
+        ("stan_znaku",         FIELD_STRING),
+        ("opis_topograficzny", FIELD_STRING),
+        ("teryt_powiatu",      FIELD_STRING),
+        ("zrodlo_wfs",         FIELD_STRING),
     ]
 
     FIELD_VARIANTS = {
@@ -316,17 +241,17 @@ class BdsogWysokHarmonizer(BaseHarmonizer):
     UNIQUE_FIELD = "nr_punktu"
 
     TARGET_SCHEMA = [
-        ("nr_punktu",          QVariant.String),
-        ("rodzaj_osnowy",      QVariant.String),
-        ("h_plevrf2007nh",     QVariant.Double),
-        ("mh_plevrf2007nh",    QVariant.String),
-        ("h_plkron86nh",       QVariant.Double),
-        ("mh_plkron86nh",      QVariant.String),
-        ("typ_stabilizacji",   QVariant.String),
-        ("stan_znaku",         QVariant.String),
-        ("opis_topograficzny", QVariant.String),
-        ("teryt_powiatu",      QVariant.String),
-        ("zrodlo_wfs",         QVariant.String),
+        ("nr_punktu",          FIELD_STRING),
+        ("rodzaj_osnowy",      FIELD_STRING),
+        ("h_plevrf2007nh",     FIELD_DOUBLE),
+        ("mh_plevrf2007nh",    FIELD_STRING),
+        ("h_plkron86nh",       FIELD_DOUBLE),
+        ("mh_plkron86nh",      FIELD_STRING),
+        ("typ_stabilizacji",   FIELD_STRING),
+        ("stan_znaku",         FIELD_STRING),
+        ("opis_topograficzny", FIELD_STRING),
+        ("teryt_powiatu",      FIELD_STRING),
+        ("zrodlo_wfs",         FIELD_STRING),
     ]
 
     FIELD_VARIANTS = {
@@ -347,14 +272,15 @@ class BdsogWysokHarmonizer(BaseHarmonizer):
 # ---------------------------------------------------------------------------
 class EgibPktHarmonizer(BaseHarmonizer):
     LAYER_NAME = "Punkty graniczne"
+    STYLE = "punkty_graniczne"
     GEOM_TYPE = "Point"
     UNIQUE_FIELD = "NUMER_PUNKTU"
 
     TARGET_SCHEMA = [
-        ("NUMER_PUNKTU",    QVariant.String),
-        ("STABILIZACJA",  QVariant.String),
-        ("ISD",      QVariant.String),
-        ("SPD",      QVariant.String),
+        ("NUMER_PUNKTU",    FIELD_STRING),
+        ("STABILIZACJA",  FIELD_STRING),
+        ("ISD",      FIELD_STRING),
+        ("SPD",      FIELD_STRING),
     ]
 
     FIELD_VARIANTS = {
@@ -364,16 +290,17 @@ class EgibPktHarmonizer(BaseHarmonizer):
         "SPD":     ["SPD", "spd"],
     }
 
+
 class EgibBudHarmonizer(BaseHarmonizer):
     LAYER_NAME = "Budynki"
     GEOM_TYPE = "Polygon"
     UNIQUE_FIELD = "ID_BUDYNKU"
 
     TARGET_SCHEMA = [
-        ("ID_BUDYNKU",    QVariant.String),
-        ("RODZAJ",  QVariant.String),
-        ("KONDYGNACJE_NADZIEMNE",      QVariant.String),
-        ("KONDYGNACJE_PODZIEMNE",      QVariant.String),
+        ("ID_BUDYNKU",    FIELD_STRING),
+        ("RODZAJ",  FIELD_STRING),
+        ("KONDYGNACJE_NADZIEMNE",      FIELD_STRING),
+        ("KONDYGNACJE_PODZIEMNE",      FIELD_STRING),
     ]
 
     FIELD_VARIANTS = {
@@ -383,21 +310,22 @@ class EgibBudHarmonizer(BaseHarmonizer):
         "KONDYGNACJE_PODZIEMNE":     ["KONDYGNACJE_PODZIEMNE", "kondygnaje_podziemne"],
     }
 
+
 class EgibDziHarmonizer(BaseHarmonizer):
     LAYER_NAME = "Dzialki"
     GEOM_TYPE = "Polygon"
     UNIQUE_FIELD = "ID_DZIALKI"
 
     TARGET_SCHEMA = [
-        ("ID_DZIALKI",    QVariant.String),
-        ("NUMER_DZIALKI",  QVariant.String),
-        ("NUMER_OBREBU",      QVariant.String),
-        ("NUMER_JEDNOSTKI",      QVariant.String),
-        ("NAZWA_GMINY",      QVariant.String),
-        ("POLE_EWIDENCYJNE",      QVariant.String),
-        ("KLASOUZYTKI_EGIB",      QVariant.String),
-        ("GRUPA_REJESTROWA",      QVariant.String),
-        ("DATA",      QVariant.String)
+        ("ID_DZIALKI",    FIELD_STRING),
+        ("NUMER_DZIALKI",  FIELD_STRING),
+        ("NUMER_OBREBU",      FIELD_STRING),
+        ("NUMER_JEDNOSTKI",      FIELD_STRING),
+        ("NAZWA_GMINY",      FIELD_STRING),
+        ("POLE_EWIDENCYJNE",      FIELD_STRING),
+        ("KLASOUZYTKI_EGIB",      FIELD_STRING),
+        ("GRUPA_REJESTROWA",      FIELD_STRING),
+        ("DATA",      FIELD_STRING)
     ]
 
     FIELD_VARIANTS = {
@@ -413,19 +341,21 @@ class EgibDziHarmonizer(BaseHarmonizer):
         "DATA":     ["DATA", "data"],
     }
 
+
 class RCNHarmonizer(BaseHarmonizer):
     LAYER_NAME = "Transakcje"
+    STYLE = "transakcje"
     GEOM_TYPE = "Point"
     UNIQUE_FIELD = "lokalny_id"
 
     TARGET_SCHEMA = [
-        ("serwis_rcn",    QVariant.String),
-        ("teryt",  QVariant.String),
-        ("lokalny_id",      QVariant.String),
-        ("data_transakcji",      QVariant.String),
-        ("rodzaj_transakcji",      QVariant.String),
-        ("rodzaj_nieruchomosci",      QVariant.String),
-        ("link",      QVariant.String),
+        ("serwis_rcn",    FIELD_STRING),
+        ("teryt",  FIELD_STRING),
+        ("lokalny_id",      FIELD_STRING),
+        ("data_transakcji",      FIELD_STRING),
+        ("rodzaj_transakcji",      FIELD_STRING),
+        ("rodzaj_nieruchomosci",      FIELD_STRING),
+        ("link",      FIELD_STRING),
     ]
 
     FIELD_VARIANTS = {
@@ -438,15 +368,16 @@ class RCNHarmonizer(BaseHarmonizer):
         "link":     ["link", "LINK"],
     }
 
+
 class RCN2026Harmonizer(BaseHarmonizer):
     LAYER_NAME = "Dzialki (RCN)"
     GEOM_TYPE = "Polygon"
     UNIQUE_FIELD = "tran_lokalny_id_iip"
 
     TARGET_SCHEMA = [
-        ("serwis_rcn",    QVariant.String),
-        ("teryt",  QVariant.String),
-        ("tran_lokalny_id_iip",      QVariant.String),
+        ("serwis_rcn",    FIELD_STRING),
+        ("teryt",  FIELD_STRING),
+        ("tran_lokalny_id_iip",      FIELD_STRING),
     ]
 
     FIELD_VARIANTS = {
@@ -455,17 +386,19 @@ class RCN2026Harmonizer(BaseHarmonizer):
         "tran_lokalny_id_iip":     ["tran_lokalny_id_iip", "TRAN_LOKALNY_ID_IIP"],
     }
 
+
 class BDOT500BudHarmonizer(BaseHarmonizer):
     LAYER_NAME = "Budynki i obiekty towarzyszące"
+    STYLE = "budynki_bdot500"
     GEOM_TYPE = "Polygon"
     UNIQUE_FIELD = "ID_IIP"
 
     TARGET_SCHEMA = [
-        ("NAZWA_OBIEKTU",    QVariant.String),
-        ("KOD_OBKIETU",  QVariant.String),
-        ("ID_IIP",      QVariant.String),
-        ("ETYKIETA",      QVariant.String),
-        ("DATA",      QVariant.String)
+        ("NAZWA_OBIEKTU",    FIELD_STRING),
+        ("KOD_OBKIETU",  FIELD_STRING),
+        ("ID_IIP",      FIELD_STRING),
+        ("ETYKIETA",      FIELD_STRING),
+        ("DATA",      FIELD_STRING)
     ]
 
     FIELD_VARIANTS = {
@@ -477,13 +410,9 @@ class BDOT500BudHarmonizer(BaseHarmonizer):
     }
 
 
-
-
-
 # ---------------------------------------------------------------------------
 # Fabryka
 # ---------------------------------------------------------------------------
-
 _HARMONIZER_MAP: dict = {
     "bdsog_poziom": BdsogPoziomHarmonizer,
     "bdsog_wysok":  BdsogWysokHarmonizer,

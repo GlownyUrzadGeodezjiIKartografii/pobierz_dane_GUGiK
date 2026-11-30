@@ -21,15 +21,14 @@ Pobieranie danych GUGiK
  *                                                                         *
  ***************************************************************************/
 """
-from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, Qt
+from qgis.PyQt.QtCore import QCoreApplication, QLocale, QSettings, Qt, QTranslator
 from qgis.PyQt.QtGui import QIcon
-# from qgis.PyQt.QtWidgets import QAction
-from qgis.PyQt.QtGui import QAction
-# Initialize Qt resources from file resources.py
-from .resources import *
+from .qt_compat import QAction
+from .core import i18n
+
 
 # Import the code for the DockWidget
-from .pobierz_dane_GUGiK_dockwidget import PD_GUGiKDockWidget
+from .ui.dock import PD_GUGiKDock
 import os.path
 
 
@@ -51,31 +50,42 @@ class PD_GUGiK:
         self.plugin_dir = os.path.dirname(__file__)
 
         # initialize locale
-        locale = QSettings().value('locale/userLocale')[0:2]
-        locale_path = os.path.join(
-            self.plugin_dir,
-            'i18n',
-            'PD_GUGiK_{}.qm'.format(locale))
+        # Język z ustawień QGIS; gdy wpisu brak (świeży profil) – język systemu
+        # Gdy w QGIS nie zaznaczono „Zastąp ustawienia regionalne”, interfejs jest w języku
+        # systemu, a locale/userLocale może zostać po dawnym wyborze – wtedy liczy się system.
+        s = QSettings()
+        override = s.value('locale/overrideFlag', None)
+        use_saved = override is None or str(override).lower() in ('true', '1')
+        locale = ((s.value('locale/userLocale', '', type=str) if use_saved else '')
+                  or QLocale().name())[0:2]
+        locale_path = os.path.join(self.plugin_dir, 'i18n', 'PD_GUGiK_{}.qm'.format(locale))
+        if locale != 'pl' and not os.path.exists(locale_path):
+            # napisy w kodzie są po polsku; każdy inny język dostaje angielski
+            locale_path = os.path.join(self.plugin_dir, 'i18n', 'PD_GUGiK_en.qm')
 
+        self.translator = None
         if os.path.exists(locale_path):
             self.translator = QTranslator()
-            self.translator.load(locale_path)
-            QCoreApplication.installTranslator(self.translator)
+            if self.translator.load(locale_path):
+                QCoreApplication.installTranslator(self.translator)
+            else:
+                self.translator = None
 
         # Declare instance attributes
         self.actions = []
-        self.menu = self.tr(u'&Pobierz dane GUGiK')
+        self.menu = i18n.tr('&Pobierz dane GUGiK')
         # TODO: We are going to let the user set this up in a future iteration
         self.toolbar = self.iface.addToolBar(u'PobieranieGUGiK')
         self.toolbar.setObjectName(u'PobieranieGUGiK')
 
-        #print "** INITIALIZING PD_GUGiK"
+        # print "** INITIALIZING PD_GUGiK"
 
         self.pluginIsActive = False
         self.dockwidget = None
-
+        self.provider = None
 
     # noinspection PyMethodMayBeStatic
+
     def tr(self, message):
         """Get the translation for a string using Qt translation API.
 
@@ -88,20 +98,19 @@ class PD_GUGiK:
         :rtype: QString
         """
         # noinspection PyTypeChecker,PyArgumentList,PyCallByClass
-        return QCoreApplication.translate('PobieranieGUGiK', message)
-
+        return i18n.tr(message)
 
     def add_action(
-        self,
-        icon_path,
-        text,
-        callback,
-        enabled_flag=True,
-        add_to_menu=True,
-        add_to_toolbar=True,
-        status_tip=None,
-        whats_this=None,
-        parent=None):
+            self,
+            icon_path,
+            text,
+            callback,
+            enabled_flag=True,
+            add_to_menu=True,
+            add_to_toolbar=True,
+            status_tip=None,
+            whats_this=None,
+            parent=None):
         """Add a toolbar icon to the toolbar.
 
         :param icon_path: Path to the icon for this action. Can be a resource
@@ -164,26 +173,36 @@ class PD_GUGiK:
 
         return action
 
-
     def initGui(self):
         """Create the menu entries and toolbar icons inside the QGIS GUI."""
 
-        icon_path = ':/plugins/pobierz_dane_GUGiK/icon.png'
+        icon_path = os.path.join(os.path.dirname(__file__), 'icon.png')
         self.add_action(
             icon_path,
-            text=self.tr(u'Pobierz dane GUGiK'),
+            text=i18n.tr('Pobierz dane GUGiK'),
             callback=self.run,
             parent=self.iface.mainWindow())
+        self.initProcessing()
 
-    #--------------------------------------------------------------------------
+    def initProcessing(self):
+        """Algorytmy w Przyborniku Processing (Pobierz dane GUGiK)."""
+        from qgis.core import QgsApplication
+        from .processing.provider import GugikProvider
+        self.provider = GugikProvider()
+        QgsApplication.processingRegistry().addProvider(self.provider)
+
+    # --------------------------------------------------------------------------
 
     def onClosePlugin(self):
         """Cleanup necessary items here when plugin dockwidget is closed"""
 
-        #print "** CLOSING PD_GUGiK"
+        # print "** CLOSING PD_GUGiK"
 
         # disconnects
-        self.dockwidget.closingPlugin.disconnect(self.onClosePlugin)
+        try:
+            self.dockwidget.closingPlugin.disconnect(self.onClosePlugin)
+        except (TypeError, RuntimeError):
+            pass
 
         # remove this statement if dockwidget is to remain
         # for reuse if plugin is reopened
@@ -193,21 +212,42 @@ class PD_GUGiK:
 
         self.pluginIsActive = False
 
-
     def unload(self):
-        """Removes the plugin menu item and icon from QGIS GUI."""
-
-        #print "** UNLOAD PD_GUGiK"
-
+        """
+        Wyłączenie/przeładowanie wtyczki: usuwa menu, pasek narzędzi i panel,
+        przerywa trwające pobierania. Bez tego panel zostawał w QGIS.
+        """
+        if getattr(self, "provider", None) is not None:
+            from qgis.core import QgsApplication
+            QgsApplication.processingRegistry().removeProvider(self.provider)
+            self.provider = None
         for action in self.actions:
-            self.iface.removePluginVectorMenu(
-                self.tr(u'&Pobierz dane GUGiK'),
-                action)
+            self.iface.removePluginVectorMenu(self.menu, action)
             self.iface.removeToolBarIcon(action)
-        # remove the toolbar
-        del self.toolbar
+        self.actions = []
 
-    #--------------------------------------------------------------------------
+        if self.dockwidget is not None:
+            try:
+                self.dockwidget.closingPlugin.disconnect(self.onClosePlugin)
+            except (TypeError, RuntimeError):
+                pass
+            self.dockwidget.shutdown()
+            self.iface.removeDockWidget(self.dockwidget)
+            self.dockwidget.setParent(None)
+            self.dockwidget.deleteLater()
+            self.dockwidget = None
+        self.pluginIsActive = False
+
+        if self.toolbar is not None:
+            self.iface.mainWindow().removeToolBar(self.toolbar)
+            self.toolbar.deleteLater()
+            self.toolbar = None
+
+        if self.translator is not None:
+            QCoreApplication.removeTranslator(self.translator)
+            self.translator = None
+
+    # --------------------------------------------------------------------------
 
     def run(self):
         """Run method that loads and starts the plugin"""
@@ -215,14 +255,14 @@ class PD_GUGiK:
         if not self.pluginIsActive:
             self.pluginIsActive = True
 
-            #print "** STARTING PD_GUGiK"
+            # print "** STARTING PD_GUGiK"
 
             # dockwidget may not exist if:
             #    first run of plugin
             #    removed on close (see self.onClosePlugin method)
-            if self.dockwidget == None:
+            if self.dockwidget is None:
                 # Create the dockwidget (after translation) and keep reference
-                self.dockwidget = PD_GUGiKDockWidget()
+                self.dockwidget = PD_GUGiKDock(self.iface)
 
             # connect to provide cleanup on closing of dockwidget
             self.dockwidget.closingPlugin.connect(self.onClosePlugin)
