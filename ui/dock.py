@@ -47,6 +47,17 @@ def load_style_sheet() -> str:
 
 
 POINT_CLOUD_EXT = (".copc.laz", ".laz", ".las", ".copc")
+# ZIP bez konwersji (np. modele siatkowe OBJ) – tylko zapis w folderze; paczki GML zob. _open_package
+SAVE_ONLY_EXT = (".zip",)
+
+
+def loads_as_layer(path: str) -> bool:
+    return not path.lower().endswith(SAVE_ONLY_EXT)
+
+
+def package_gpkg(zip_path: str) -> str:
+    """GeoPackage z warstwami paczki, zapisywany obok archiwum."""
+    return os.path.splitext(zip_path)[0] + ".gpkg"
 
 
 class PD_GUGiKDock(QDockWidget):
@@ -255,12 +266,12 @@ class PD_GUGiKDock(QDockWidget):
             return tr("Narysuj wielokąt na mapie (przycisk „Rysuj na mapie…”).")
         if scope.kind == "layer":
             if scope.layer is None:
-                return tr("Wybierz warstwę poligonową.")
+                return tr("Wybierz warstwę z obiektami (poligony, linie lub punkty).")
             if scope.selected_only and scope.layer.selectedFeatureCount() == 0:
                 return tr("Zaznacz obiekty na wybranej warstwie albo odznacz „Tylko zaznaczone”.")
         if sel.eziudp and eziudp.scope_problem(scope):
             return eziudp.scope_problem(scope)
-        if scope.kind in ("ids", "obreb") and sel.skorowidz is not None:
+        if scope.kind in ("ids", "obreb", "address") and sel.skorowidz is not None:
             return tr("Dla skorowidzów wybierz zakres: jednostkę, mapę albo warstwę.")
         if scope.kind == "ids" and not scope.ids:
             return tr("Wpisz identyfikatory albo wczytaj je z pliku.")
@@ -271,6 +282,11 @@ class PD_GUGiKDock(QDockWidget):
                 return tr("Nie znaleziono obrębu o tej nazwie – wpisz jego kod, np. 146501_1.0001.")
             if not self._parcel_sources(sel):
                 return tr("Wyszukiwanie po obrębie i numerze dotyczy działek – zaznacz działki EGiB lub RCN.")
+        if scope.kind == "address":
+            if not scope.address:
+                return tr("Wpisz adres, np. Warszawa, Wspólna 2.")
+            if not self._parcel_sources(sel):
+                return tr("Wyszukiwanie po adresie dotyczy działek – zaznacz działki EGiB lub RCN.")
         return ""
 
     @staticmethod
@@ -443,6 +459,8 @@ class PD_GUGiKDock(QDockWidget):
                 self._download(s, self._id_queries(s, scope.ids), out, scope.describe())
         elif scope.kind == "obreb":
             self._start_obreb(sel, scope, out)
+        elif scope.kind == "address":
+            self._start_address(sel, scope, out)
 
     # ------------------------------------------------------------------ po TERYT
 
@@ -468,12 +486,13 @@ class PD_GUGiKDock(QDockWidget):
                     self.notify(tr("Nie udało się pobrać granicy jednostki z PRG."), Qgis.MessageLevel.Warning)
                 return
             if sel.skorowidz is not None:
-                self._search_skorowidz(sel, geom)
+                self._search_skorowidz(sel, geom, teryt)
             for s in wfs:
                 row = rows[s.label]
                 if not row.running or row.canceled:   # anulowane przed pobraniem granicy
                     continue
-                q = scope_mod.teryt_query(s, teryt, geom, precise=scope.precise)
+                q = scope_mod.teryt_query(s, teryt, geom, precise=scope.precise,
+                                         touching=scope.touching)
                 self._download(s, [q], out, f"TERYT {teryt}", row=row)
         self._run(task, got_boundary)
 
@@ -519,8 +538,12 @@ class PD_GUGiKDock(QDockWidget):
         if len(feats) > 100 and not self.ask(
                 tr("Warstwa ma ") + str(len(feats)) + tr(" obiektów – każdy to osobne zapytanie. Kontynuować?")):
             return
-        geoms = [self._to_2180(f.geometry(), layer.crs()) for f in feats
-                 if f.hasGeometry() and not f.geometry().isEmpty()]
+        geoms = scope_mod.scope_geometries([self._to_2180(f.geometry(), layer.crs()) for f in feats
+                                            if f.hasGeometry() and not f.geometry().isEmpty()],
+                                           scope.buffer)
+        if not geoms:
+            self.notify(tr("Zakres jest pusty."), Qgis.MessageLevel.Warning)
+            return
         if sel.skorowidz is not None:
             self._search_skorowidz(sel, QgsGeometry.unaryUnion(geoms))
         for s in sel.sources:
@@ -544,16 +567,71 @@ class PD_GUGiKDock(QDockWidget):
                            out, parcel_id)
 
     def _choose_obreb(self, candidates) -> str:
-        dlg = QDialog(self)
-        dlg.setWindowTitle(tr("Wybierz obręb"))
-        dlg.setMinimumWidth(420)
-        lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel(tr("Jest kilka obrębów o tej nazwie. Wybierz właściwy:")))
-        lst = QListWidget()
+        items = []
         for t in candidates:
             info = self.units.obreby_teryt_to_info.get(t, {})
-            lst.addItem(f"{info.get('nazwa', t)} ({t}) – {tr('gmina')} {self.units.gmina_name(t) or '?'}, "
-                        f"{self.units.powiat_name(t) or '?'}")
+            items.append(f"{info.get('nazwa', t)} ({t}) – {tr('gmina')} {self.units.gmina_name(t) or '?'}, "
+                         f"{self.units.powiat_name(t) or '?'}")
+        i = self._choose(tr("Wybierz obręb"), tr("Jest kilka obrębów o tej nazwie. Wybierz właściwy:"), items)
+        return candidates[i] if i >= 0 else ""
+
+    def _start_address(self, sel, scope, out) -> None:
+        """Adres → punkt adresowy (geokodowanie GUGiK) → id działki (ULDK) → dane z usług zbiorczych."""
+        sources = self._parcel_sources(sel)
+        row = self.tasks.add(tr("Adres: ") + scope.address)
+        task = tasks.address_search(scope.address)
+        row.attach(task)
+
+        def found(addresses):
+            if not row.running or row.canceled:
+                return
+            if addresses is None:
+                row.finish(tr("Usługa geokodowania nie odpowiada: ") + net.friendly(task.error)
+                           if task.error else tr("Anulowano."), ok=False)
+                return
+            if not addresses:
+                row.finish(tr("Nie znaleziono adresu – wpisz miejscowość, ulicę i numer, "
+                              "np. Warszawa, Wspólna 2."), ok=False)
+                return
+            i = 0 if len(addresses) == 1 else self._choose(
+                tr("Wybierz adres"), tr("Pasuje kilka adresów. Wybierz właściwy:"),
+                [f"{a.label} – {a.unit}" if a.unit else a.label for a in addresses])
+            if i < 0:
+                row.finish(tr("Anulowano."), ok=False)
+                return
+            self._parcel_at_address(sources, addresses[i], out, row)
+        self._run(task, found)
+
+    def _parcel_at_address(self, sources, address, out, row) -> None:
+        task = tasks.parcel_at(address.x, address.y)
+        row.attach(task)
+
+        def got(parcel_id):
+            if not row.running or row.canceled:
+                return
+            if parcel_id is None:
+                row.finish(tr("ULDK nie odpowiada: ") + net.friendly(task.error)
+                           if task.error else tr("Anulowano."), ok=False)
+                return
+            if not parcel_id:
+                row.finish(tr("Pod adresem {0} ULDK nie znalazło działki.").format(address.label), ok=False)
+                return
+            log.info(f"[UI] Adres {address.label} ({address.x:.2f}, {address.y:.2f}) → działka {parcel_id}")
+            row.finish(address.label + " → " + tr("działka ") + parcel_id)
+            for s in sources:
+                self._download(s, [tasks.Query(filters.ids(s.id_field, [parcel_id]), label=parcel_id)],
+                               out, parcel_id)
+        self._run(task, got)
+
+    def _choose(self, title: str, prompt: str, items: list) -> int:
+        """Okno wyboru jednej pozycji z listy; numer pozycji albo -1 (anulowano)."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setMinimumWidth(420)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(prompt))
+        lst = QListWidget()
+        lst.addItems(items)
         lst.setCurrentRow(0)
         lst.itemDoubleClicked.connect(lambda *_: dlg.accept())
         lay.addWidget(lst)
@@ -561,9 +639,9 @@ class PD_GUGiKDock(QDockWidget):
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
         lay.addWidget(buttons)
-        if dlg.exec() == QDialog.DialogCode.Accepted and lst.currentRow() >= 0:
-            return candidates[lst.currentRow()]
-        return ""
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            return lst.currentRow()
+        return -1
 
     # ------------------------------------------------------------------ pobieranie WFS
 
@@ -616,8 +694,12 @@ class PD_GUGiKDock(QDockWidget):
                 if source.opendata:
                     text += tr(" Dla całego powiatu lub województwa szybsza jest paczka opendata "
                                "(zakładka „Jednostka”).")
+                if result.failed:
+                    text += " " + tr("„Pobierz mimo to” ponowi też wcześniejsze nieudane "
+                                     "zapytania ({0}).").format(len(result.failed))
                 row.finish(text, ok=False)
-                rest = queries[result.too_large_at:]       # wcześniejsze zapytania są już w warstwie
+                # udane wcześniejsze zapytania są już w warstwie; nieudane idą jeszcze raz
+                rest = list(result.failed) + queries[result.too_large_at:]
                 row.offer_retry(lambda: self._download(source, rest, out, scope_text, tag=tag,
                                                        allow_large=True, writer=writer),
                                 tr("Pobierz mimo to"), tr("Pobierz wszystkie obiekty z tego zakresu"))
@@ -677,30 +759,27 @@ class PD_GUGiKDock(QDockWidget):
 
     # ================================================================== skorowidze
 
-    def _search_skorowidz(self, sel, geom) -> None:
+    def _search_skorowidz(self, sel, geom, code: str = "") -> None:
         svc = sel.skorowidz
-        names = ([f"{svc.layer_name}{y}{svc.layer_suffix}" for y in sel.years]
-                 if svc.year_range is not None else [svc.layer_name])
-        task = tasks.SkorowidzSearchTask(svc.url, names, geom)
-        row = self.tasks.add(tr("Skorowidz: ") + svc.label, task)
-
-        year_of = dict(zip(names, sel.years)) if svc.year_range is not None else {}
+        requests = svc.requests(sel.years)
+        task = tasks.SkorowidzSearchTask(svc, requests, geom, code)
+        row = self.tasks.add(tr("Skorowidz: ") + tr(svc.label), task)
 
         def done(features, errors):
-            failed = [year_of[n] for n, _ in errors if n in year_of]
+            failed = [key for key, _ in errors if key in sel.years]
             note = (tr("; niedostępne roczniki: ") + ", ".join(failed)
                     + tr(" (mogą nie być jeszcze opublikowane)")) if failed else ""
             if not features:
                 msg = tr("Brak arkuszy w tym zakresie.")
-                if errors and len(errors) == len(names):
+                if errors and len(errors) == len(requests):
                     msg = (tr("Brak rocznika w usłudze: ") + ", ".join(failed)
                            + tr(" (może nie być jeszcze opublikowany).")) if failed \
                         else tr("Błąd: ") + errors[0][1][:200]
                     note = ""
-                row.finish(msg + note, ok=not errors or len(errors) < len(names))
+                row.finish(msg + note, ok=not errors or len(errors) < len(requests))
                 return
             row.finish(tr("Znaleziono arkuszy: ") + str(len(features)) + note)
-            self._show_sheets(features, svc.label)
+            self._show_sheets(features, tr(svc.label))
         self._run(task, done)
 
     def _show_sheets(self, features, title) -> SheetsDialog:
@@ -738,17 +817,60 @@ class PD_GUGiKDock(QDockWidget):
         queue, present = [], []
         for s in sheets:
             path = os.path.join(folder, s.file_name)
-            if skip_existing and already_downloaded(path, s.size_mb):
-                present.append(path)
+            mode = str(s.attrs.get("konwersja") or "") if s.attrs else ""
+            if mode and os.path.exists(package_gpkg(path)):
+                present.append((path, mode))           # paczka już przygotowana – tylko wczytanie
+            elif skip_existing and already_downloaded(path, s.size_mb):
+                present.append((path, mode))
             else:
-                queue.append((s.url, path, s.size_mb))
-        for path in present:
-            self._load_file_as_layer(path, os.path.basename(path))
+                queue.append((s.url, path, s.size_mb, mode))
+        for path, mode in present:
+            if mode:
+                self._open_package(path, mode)
+            elif loads_as_layer(path):
+                self._load_file_as_layer(path, os.path.basename(path))
         if present:
+            loaded = any(mode or loads_as_layer(p) for p, mode in present)
             self.notify(tr("Pominięto plików już obecnych w folderze: ") + str(len(present))
-                        + tr(" (wczytano je na mapę)."))
+                        + (tr(" (wczytano je na mapę).") if loaded else "."))
         self._raster_queue.extend(queue)
         self._next_raster()
+
+    def _open_package(self, zip_path: str, mode: str) -> None:
+        """Paczka GML → GeoPackage obok archiwum (raz, w tle) → warstwy w podgrupie paczki."""
+        gpkg = package_gpkg(zip_path)
+        out = self.output.output()
+        group = os.path.splitext(os.path.basename(zip_path))[0].removeprefix("InneDane_")
+
+        def load(path, row=None):
+            try:
+                added = layers.add_package(path, out.load_style, out, group=group)
+            except Exception as exc:
+                added, err = [], str(exc)
+            else:
+                err = "" if added else tr("brak warstw do wczytania")
+            if mode == "3d" and len(added) == 1:      # jedna warstwa – nazwa paczki, nie pliku .gpkg
+                added[0].setName(out.layer_name(group))
+            if row is not None:
+                row.finish(tr("Wczytano warstw: ") + str(len(added)) if added
+                           else tr("Nie wczytano: ") + err, ok=bool(added))
+            elif not added:
+                self.notify(tr("Nie wczytano paczki ") + os.path.basename(zip_path) + ": " + err,
+                            Qgis.MessageLevel.Warning)
+
+        if os.path.exists(gpkg):
+            load(gpkg)
+            return
+        task = tasks.PackageConvertTask(zip_path, gpkg, mode, layer=group)
+        row = self.tasks.add(tr("Warstwy z paczki ") + os.path.basename(zip_path), task)
+
+        def done(path):
+            if path:
+                load(path, row)
+            else:
+                row.finish(tr("Nie przygotowano warstw: ") + net.friendly(task.error)
+                           if task.error else tr("Przerwano."), ok=False)
+        self._run(task, done)
 
     def _files_running(self) -> int:
         return sum(1 for t in self.running_tasks if isinstance(t, tasks.FileDownloadTask))
@@ -759,7 +881,7 @@ class PD_GUGiKDock(QDockWidget):
             self._start_raster()
 
     def _start_raster(self) -> None:
-        url, path, size_mb = self._raster_queue.pop(0)
+        url, path, size_mb, mode = self._raster_queue.pop(0)
         task = tasks.FileDownloadTask(url, path, os.path.basename(path))
         size = format_size(size_mb)
         left = len(self._raster_queue)
@@ -767,7 +889,14 @@ class PD_GUGiKDock(QDockWidget):
                              + (tr(" · w kolejce: ") + str(left) if left else ""), task)
 
         def done(saved):
-            if saved:
+            if saved and mode:
+                self._batch["files"] += 1
+                row.finish(tr("Zapisano: ") + saved)
+                self._open_package(saved, mode)
+            elif saved and not loads_as_layer(saved):
+                self._batch["files"] += 1
+                row.finish(tr("Zapisano: ") + saved)
+            elif saved:
                 self._load_file_as_layer(saved, os.path.basename(saved))
                 self._batch["files"] += 1
                 row.finish(tr("Zapisano i wczytano."))

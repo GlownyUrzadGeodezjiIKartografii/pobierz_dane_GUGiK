@@ -9,6 +9,7 @@ from qgis.core import Qgis, QgsGeometry
 
 from . import tr
 from ..core import tasks
+from ..core.scope import scope_geometries
 from ..eziudp_wfs_task import AVAILABLE_LAYERS_BY_KEY, EziudpWfsTask
 from ..powiaty_index import PowiatyIndex
 
@@ -59,7 +60,7 @@ def start(dock, sel, scope, out) -> None:
         elif len(teryt) == 4:
             launch(dock, keys, [teryt], None, None, out, scope.describe())
         else:
-            _start_with_boundary(dock, keys, teryt, out, scope.describe())
+            _start_with_boundary(dock, keys, teryt, out, scope.describe(), scope.touching)
         return
 
     if scope.kind in ("extent", "rect"):
@@ -69,8 +70,8 @@ def start(dock, sel, scope, out) -> None:
         geom = dock._to_2180(scope.geom)
     else:
         feats = scope.layer.selectedFeatures() if scope.selected_only else scope.layer.getFeatures()
-        parts = [dock._to_2180(f.geometry(), scope.layer.crs()) for f in feats
-                 if f.hasGeometry() and not f.geometry().isEmpty()]
+        parts = scope_geometries([dock._to_2180(f.geometry(), scope.layer.crs()) for f in feats
+                                  if f.hasGeometry() and not f.geometry().isEmpty()], scope.buffer)
         geom = QgsGeometry.unaryUnion(parts) if parts else QgsGeometry()
     if geom.isEmpty():
         dock.notify(tr("Zakres jest pusty."), Qgis.MessageLevel.Warning)
@@ -82,7 +83,7 @@ def start(dock, sel, scope, out) -> None:
     launch(dock, keys, teryts, geom.boundingBox(), geom, out, scope.describe())
 
 
-def _start_with_boundary(dock, keys, teryt, out, label) -> None:
+def _start_with_boundary(dock, keys, teryt, out, label, touching=False) -> None:
     """Gmina / obręb: granica z PRG w tle, potem pobieranie z usługi powiatu przycięte do granicy."""
     row = dock.tasks.add(_title(keys, [teryt[:4]], label))
     task = tasks.BoundaryTask(teryt)
@@ -96,9 +97,10 @@ def _start_with_boundary(dock, keys, teryt, out, label) -> None:
             return
         if geom is None:
             row.finish(tr("Nie udało się pobrać granicy jednostki z PRG."), ok=False)
-            row.offer_retry(lambda: _start_with_boundary(dock, keys, teryt, out, label))
+            row.offer_retry(lambda: _start_with_boundary(dock, keys, teryt, out, label, touching))
             return
-        launch(dock, keys, [teryt[:4]], geom.boundingBox(), geom, out, label, row=row)
+        launch(dock, keys, [teryt[:4]], geom.boundingBox(), geom, out, label, row=row,
+               touching=touching)
     dock._run(task, done)
 
 
@@ -109,11 +111,16 @@ def _title(keys, teryts, label) -> str:
     return f"{what} · {where}"
 
 
-def launch(dock, keys, teryts, rect, clip, out, label, row=None, pairs=None, names=None) -> None:
-    """`names` – nazwy warstw z pobrania, które ponawiamy (dopisanie do tych samych warstw)."""
+def launch(dock, keys, teryts, rect, clip, out, label, row=None, pairs=None, names=None,
+           touching=False) -> None:
+    """
+    `names` – nazwy warstw z pobrania, które ponawiamy (dopisanie do tych samych warstw).
+    `touching` – przy przycięciu do `clip` zostają też obiekty styczne do granicy jednostki.
+    """
     whole = rect is None
     task = EziudpWfsTask(teryts, keys, rect, clip, out, pairs, scope_text=label,
-                         powiat_rects=_powiat_rects(teryts) if whole else None, names=names)
+                         powiat_rects=_powiat_rects(teryts) if whole else None, names=names,
+                         touching=touching)
     if row is None:
         row = dock.tasks.add(_title(keys, teryts, label), task)
     else:
@@ -149,7 +156,8 @@ def launch(dock, keys, teryts, rect, clip, out, label, row=None, pairs=None, nam
             failed = list(report.failed_pairs)
             used = dict(task.names)
             row.offer_retry(lambda: launch(dock, keys, sorted({t for t, _ in failed}), rect, clip, out,
-                                           label + tr(" (ponowienie)"), pairs=failed, names=used))
+                                           label + tr(" (ponowienie)"), pairs=failed, names=used,
+                                           touching=touching))
         if report.written:
             row.offer_show(lambda: dock._zoom_to_layers(report.written))
     dock._run(task, done)

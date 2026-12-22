@@ -15,6 +15,7 @@ from typing import Optional
 
 from ..core import log
 from ..core.i18n import tr
+from ..core.scope import normalize_teryt  # noqa: F401 – używane też przez widgets
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 
@@ -30,14 +31,6 @@ TERYT_PATTERNS = {
     "gmina": re.compile(r"^\d{6}_\d$"),
     "obręb": re.compile(r"^\d{6}_\d\.\d{4}$"),
 }
-
-
-def normalize_teryt(text: str) -> str:
-    """'1465011' → '146501_1' (gmina wpisana bez podkreślenia); reszta bez zmian."""
-    text = (text or "").strip()
-    if len(text) == 7 and text.isdigit():
-        return f"{text[:6]}_{text[6]}"
-    return text
 
 
 def teryt_format(teryt: str) -> str:

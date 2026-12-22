@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from qgis.core import QgsApplication, QgsSettings
-from qgis.gui import QgsFileWidget, QgsMapLayerComboBox
+from qgis.gui import QgsDoubleSpinBox, QgsFileWidget, QgsMapLayerComboBox
 from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QCompleter, QFileDialog, QFrame,
@@ -23,7 +23,7 @@ from . import mark, tr
 from ..core import catalog, layers, tasks, uldk
 from ..core.catalog import EGIB_DZIALKI_ATTRIBUTES
 from ..eziudp_wfs_task import AVAILABLE_LAYERS, AVAILABLE_LAYERS_BY_KEY
-from ..qt_compat import LAYER_FILTER_POLYGON
+from ..qt_compat import LAYER_FILTER_GEOMETRY
 from ..skorowidz_services import SKOROWIDZ_BY_LABEL, SKOROWIDZ_SERVICES
 from ..teryt_scope_widget import TerytScopeWidget
 from .admin_units import normalize_teryt
@@ -33,6 +33,10 @@ ROLE = Qt.ItemDataRole.UserRole
 
 _KIND_NAMES = {
     "dzialki": mark("Działki"), "budynki": mark("Budynki"), "lokale": mark("Lokale"),
+}
+_LAYER_NAMES = {
+    "Strefy_wylaczone_turbin": mark("Strefy wyłączone wokół turbin"),
+    "Turbiny_wiatrowe": mark("Turbiny wiatrowe"),
 }
 _PRG_GROUPS = [
     ("A", mark("Granice administracyjne i ewidencyjne")), ("R", mark("Rejony i obwody statystyczne")),
@@ -201,7 +205,7 @@ class Selection:
             return tr("usługi powiatowe: ") + ", ".join(
                 tr(AVAILABLE_LAYERS_BY_KEY[k]["label"]) for k in self.eziudp)
         if self.skorowidz is not None:
-            return f"skorowidz: {self.skorowidz.label}"
+            return tr("skorowidz: ") + tr(self.skorowidz.label)
         return ", ".join(SourcePicker.display_name(s) for s in self.sources)
 
 
@@ -257,6 +261,12 @@ class SourcePicker(QWidget):
         kind = source.label.split(" ")[0]
         if source.group in ("EGIB", "RCN"):
             return f"{tr(_KIND_NAMES.get(kind, kind))} ({'EGiB' if source.group == 'EGIB' else 'RCN'})"
+        if kind in _LAYER_NAMES:
+            return tr(_LAYER_NAMES[kind])
+        if kind.startswith("Nowe_budynki_"):
+            return tr("Nowe budynki") + " " + kind.rsplit("_", 1)[1]
+        if kind.startswith("Arkusze_"):
+            return tr("Arkusze") + " " + kind.split("_", 1)[1].replace("_", " ")
         return kind.replace("_", " ")
 
     def _group(self, title: str, parent=None) -> QTreeWidgetItem:
@@ -310,10 +320,27 @@ class SourcePicker(QWidget):
             for s in by_group.get(f"PRG_{letter}", []):
                 self._leaf(sub, self.display_name(s), ("wfs", s.label))
 
+        g = self._group(tr("BDOT10k – nowe budynki, turbiny wiatrowe"))
+        for s in by_group["BDOT10K"]:
+            self._leaf(g, self.display_name(s), ("wfs", s.label))
+
+        g = self._group(tr("Siatki podziału arkuszowego"))
+        for s in by_group["SIATKI"]:
+            self._leaf(g, self.display_name(s), ("wfs", s.label))
+
         g = self._group(tr("Skorowidze: ortofotomapy, NMT, LIDAR"))
         for svc in SKOROWIDZ_SERVICES:
-            self._leaf(g, svc.label, ("skorowidz", svc.label),
-                       tr("Wyszukuje arkusze w zakresie; wybierasz je na mapie albo w tabeli i pobierasz"))
+            if not svc.package:
+                self._leaf(g, tr(svc.label), ("skorowidz", svc.label), tr(svc.description) if svc.description else
+                           tr("Wyszukuje arkusze w zakresie; wybierasz je na mapie albo w tabeli i pobierasz"))
+
+        g = self._group(tr("Paczki danych: BDOT10k, BDOO, modele 3D"))
+        g.setToolTip(0, tr("Gotowe paczki dla powiatu lub województwa z opendata.geoportal.gov.pl"))
+        for svc in SKOROWIDZ_SERVICES:
+            if svc.package:
+                self._leaf(g, tr(svc.label), ("skorowidz", svc.label),
+                           tr("Wyszukuje powiaty/województwa w zakresie; pobrana paczka jest zamieniana "
+                              "na GeoPackage (obok pliku ZIP) i wczytywana na mapę"))
 
         g = self._group(tr("Usługi powiatowe (EZiUDP)"))
         g.setToolTip(0, tr("Dane wprost z usług WFS powiatów zgłoszonych do EZiUDP: osnowa, EGiB "
@@ -364,10 +391,9 @@ class SourcePicker(QWidget):
     def _refresh(self) -> None:
         sel = self.selection(with_years=False)
         svc = sel.skorowidz
-        has_years = svc is not None and svc.year_range is not None
+        has_years = svc is not None and bool(svc.year_list())
         if has_years and self.year_from.property("svc") != svc.label:
-            newest, oldest = svc.year_range
-            years = [str(y) for y in range(newest, oldest - 1, -1)]
+            years = svc.year_list()
             for combo in (self.year_from, self.year_to):
                 combo.blockSignals(True)
                 combo.clear()
@@ -394,9 +420,9 @@ class SourcePicker(QWidget):
                 sel.skorowidz = SKOROWIDZ_BY_LABEL.get(key)
             else:
                 sel.eziudp.append(key)
-        if with_years and sel.skorowidz is not None and sel.skorowidz.year_range is not None:
+        if with_years and sel.skorowidz is not None and sel.skorowidz.year_list():
             a, b = int(self.year_from.currentText()), int(self.year_to.currentText())
-            sel.years = [str(y) for y in range(max(a, b), min(a, b) - 1, -1)]
+            sel.years = [y for y in sel.skorowidz.year_list() if min(a, b) <= int(y) <= max(a, b)]
         return sel
 
     @staticmethod
@@ -446,32 +472,38 @@ class SourcePicker(QWidget):
 
 @dataclass
 class Scope:
-    kind: str                       # teryt | extent | rect | polygon | layer | ids | obreb
+    kind: str                       # teryt | extent | rect | polygon | layer | ids | obreb | address
     teryt: str = ""
     precise: bool = False
+    touching: bool = False          # dołącz obiekty styczne do granicy jednostki
     rect = None                     # QgsRectangle w układzie mapy (extent / rect)
     geom = None                     # QgsGeometry w układzie mapy (polygon)
     layer = None                    # QgsVectorLayer
     selected_only: bool = False
+    buffer: float = 0.0             # [m] bufor wokół obiektów warstwy
     ids: list = field(default_factory=list)
     obreb: str = ""
     nr: str = ""
+    address: str = ""
 
     def describe(self) -> str:
         return {
             "teryt": f"TERYT {self.teryt}", "extent": tr("widok mapy"), "rect": tr("narysowany prostokąt"),
             "polygon": tr("narysowany wielokąt"),
-            "layer": tr("warstwa ") + (self.layer.name() if self.layer else ""),
+            "layer": tr("warstwa ") + (self.layer.name() if self.layer else "")
+            + (tr(" + bufor ") + f"{self.buffer:g} m" if self.buffer > 0 else ""),
             "ids": f"{len(self.ids)}" + tr(" identyfikatorów"),
             "obreb": tr("obręb {0}, działka {1}").format(self.obreb, self.nr),
+            "address": tr("adres ") + self.address,
         }.get(self.kind, self.kind)
 
     def tag(self) -> str:
         """Krótki fragment nazwy warstwy, gdy każde pobranie trafia do osobnej warstwy."""
         return {
             "teryt": self.teryt, "extent": "widok", "rect": "prostokat", "polygon": "wielokat",
-            "layer": self.layer.name() if self.layer else "warstwa", "ids": "ID",
-            "obreb": f"{self.obreb}_{self.nr}",
+            "layer": (self.layer.name() if self.layer else "warstwa")
+            + (f"_bufor{self.buffer:g}m" if self.buffer > 0 else ""), "ids": "ID",
+            "obreb": f"{self.obreb}_{self.nr}", "address": "adres",
         }.get(self.kind, self.kind)
 
 
@@ -501,9 +533,10 @@ class ScopePicker(QWidget):
         for widget, title, tip in (
                 (self._tab_unit(), tr("Jednostka"), tr("Województwo, powiat, gmina albo obręb")),
                 (self._tab_map(), tr("Mapa"), tr("Widok mapy albo narysowany prostokąt")),
-                (self._tab_layer(), tr("Warstwa"), tr("Obiekty warstwy poligonowej")),
+                (self._tab_layer(), tr("Warstwa"),
+                 tr("Obiekty warstwy (poligony, linie, punkty), opcjonalnie z buforem")),
                 (self._tab_ids(), tr("ID"), tr("Lista identyfikatorów działek lub budynków")),
-                (self._tab_obreb(), tr("Obręb"), tr("Nazwa obrębu i numer działki"))):
+                (self._tab_obreb(), tr("Działka"), tr("Obręb i numer działki albo adres"))):
             i = self.tabs.addTab(widget, title)
             self.tabs.setTabToolTip(i, tip)
         self.tabs.setCurrentIndex(QgsSettings().value(f"{SETTINGS}/scope_tab", 0, type=int))
@@ -534,6 +567,15 @@ class ScopePicker(QWidget):
         self.chk_precise.setToolTip(tr("Zapytanie z dokładną granicą zamiast prostokąta – "
                                        "mniej zbędnych obiektów, wolniej."))
         lay.addWidget(self.chk_precise)
+        self.chk_touching = QCheckBox(tr("Dołącz obiekty styczne do granicy (np. sąsiednie jednostki)"))
+        self.chk_touching.setToolTip(tr(
+            "Domyślnie pobierane są obiekty leżące w jednostce lub częściowo w niej. Zaznacz, "
+            "żeby dołączyć też obiekty, które tylko stykają się z granicą – np. sąsiednie gminy "
+            "z warstwy granic gmin albo działki sąsiadów przy granicy."))
+        self.chk_touching.setChecked(QgsSettings().value(f"{SETTINGS}/touching", False, type=bool))
+        self.chk_touching.toggled.connect(
+            lambda on: QgsSettings().setValue(f"{SETTINGS}/touching", bool(on)))
+        lay.addWidget(self.chk_touching)
         row = QHBoxLayout()
         self.btn_show_unit = QPushButton(tr("Pokaż na mapie"))
         self.btn_show_unit.setToolTip(tr("Pobiera granicę z PRG i podświetla ją na mapie."))
@@ -558,6 +600,8 @@ class ScopePicker(QWidget):
             return
         self.teryt.set_obreby(gmina, known, tr("Obrębów ze słownika: ") + str(len(known))
                               + tr(" – sprawdzam aktualną listę w ULDK…"))
+        if any(t.key == gmina for t in self._uldk_tasks):
+            return          # ta gmina jest już sprawdzana (np. kod wpisany ręcznie wybiera ją dwa razy)
         task = tasks.RegionsTask(gmina, self.units.jednostki_for_gmina(gmina))
         task.done.connect(self._uldk_done)
         self._uldk_tasks.append(task)
@@ -567,7 +611,9 @@ class ScopePicker(QWidget):
         self._uldk_tasks = [t for t in self._uldk_tasks if t.key != gmina]
         if not obreby:
             known = self.units.obreby_for_gmina(gmina)
-            note = (tr("ULDK nie odpowiada – lista ze słownika ") if errors
+            note = (tr("Sprawdzanie w ULDK przerwane – lista ze słownika ")
+                    if errors == [tasks.REGIONS_CANCELED]
+                    else tr("ULDK nie odpowiada – lista ze słownika ") if errors
                     else tr("ULDK nie zwrócił obrębów – lista ze słownika ")) + self.units.date_text() + "."
             self.teryt.set_obreby(gmina, known, note)
             return
@@ -687,9 +733,9 @@ class ScopePicker(QWidget):
     def _tab_layer(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.addWidget(QLabel(tr("Warstwa poligonowa:")))
+        lay.addWidget(QLabel(tr("Warstwa (poligony, linie lub punkty):")))
         self.cmb_layer = QgsMapLayerComboBox()
-        self.cmb_layer.setFilters(LAYER_FILTER_POLYGON)
+        self.cmb_layer.setFilters(LAYER_FILTER_GEOMETRY)
         self.cmb_layer.layerChanged.connect(self._layer_changed)
         # W QGIS 4 pierwsza warstwa dodana do projektu wybiera się na liście bez
         # sygnału layerChanged – pilnujemy też samej listy.
@@ -700,6 +746,21 @@ class ScopePicker(QWidget):
         self.chk_selected = QCheckBox(tr("Tylko zaznaczone obiekty"))
         self.chk_selected.toggled.connect(self._layer_changed)
         lay.addWidget(self.chk_selected)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(tr("Bufor:")))
+        self.spin_buffer = QgsDoubleSpinBox()
+        self.spin_buffer.setRange(0, 10000)
+        self.spin_buffer.setDecimals(1)
+        self.spin_buffer.setSingleStep(10)
+        self.spin_buffer.setSuffix(" m")
+        self.spin_buffer.setClearValue(0)
+        self.spin_buffer.setToolTip(tr("Pobiera obiekty w tej odległości od obiektów warstwy, np. działki "
+                                       "w pasie 50 m od projektowanej drogi. 0 – tylko obiekty, które "
+                                       "obiekt warstwy przecina."))
+        self.spin_buffer.setValue(QgsSettings().value(f"{SETTINGS}/layer_buffer", 0.0, type=float))
+        self.spin_buffer.valueChanged.connect(self._buffer_changed)
+        row.addWidget(self.spin_buffer, 1)
+        lay.addLayout(row)
         self.layer_hint = hint_label()
         lay.addWidget(self.layer_hint)
         self._layer_changed()
@@ -721,6 +782,10 @@ class ScopePicker(QWidget):
 
     def _layer_changed(self, *_) -> None:
         self.refresh_layer_hint()
+        self.changed.emit()
+
+    def _buffer_changed(self, value) -> None:
+        QgsSettings().setValue(f"{SETTINGS}/layer_buffer", float(value))
         self.changed.emit()
 
     def _tab_ids(self) -> QWidget:
@@ -773,7 +838,22 @@ class ScopePicker(QWidget):
 
     def _tab_obreb(self) -> QWidget:
         w = QWidget()
-        lay = QVBoxLayout(w)
+        outer = QVBoxLayout(w)
+        modes = QHBoxLayout()
+        self.rb_parcel_nr = QRadioButton(tr("Obręb i numer"))
+        self.rb_parcel_address = QRadioButton(tr("Adres"))
+        self.rb_parcel_address.setToolTip(tr("Działka pod punktem adresowym: adres z usługi geokodowania "
+                                             "GUGiK, identyfikator działki z ULDK."))
+        grp = QButtonGroup(w)
+        for rb in (self.rb_parcel_nr, self.rb_parcel_address):
+            grp.addButton(rb)
+            modes.addWidget(rb)
+        modes.addStretch(1)
+        outer.addLayout(modes)
+
+        self.box_parcel_nr = QWidget()
+        lay = QVBoxLayout(self.box_parcel_nr)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(QLabel(tr("Nazwa albo kod obrębu:")))
         self.txt_obreb = QLineEdit()
         self.txt_obreb.setPlaceholderText(tr("np. Krzyki albo 026401_1.0012"))
@@ -790,8 +870,38 @@ class ScopePicker(QWidget):
         lay.addWidget(self.txt_nr)
         self.obreb_hint = hint_label()
         lay.addWidget(self.obreb_hint)
-        lay.addStretch(1)
+        outer.addWidget(self.box_parcel_nr)
+
+        self.box_parcel_address = QWidget()
+        lay = QVBoxLayout(self.box_parcel_address)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(QLabel(tr("Adres (miejscowość, ulica i numer):")))
+        self.txt_address = QLineEdit()
+        self.txt_address.setPlaceholderText(tr("np. Warszawa, Wspólna 2"))
+        self.txt_address.textChanged.connect(self._emit_changed)
+        lay.addWidget(self.txt_address)
+        address_hint = hint_label()
+        address_hint.setText(tr("Gdy pasuje kilka adresów, wybierzesz właściwy przy pobieraniu."))
+        lay.addWidget(address_hint)
+        outer.addWidget(self.box_parcel_address)
+
+        map_hint = hint_label()
+        map_hint.setText(tr("Działkę można też kliknąć na mapie – ikona „Pobierz działkę "
+                            "wskazaną na mapie” na pasku narzędzi."))
+        outer.addWidget(map_hint)
+        outer.addStretch(1)
+        address = QgsSettings().value(f"{SETTINGS}/parcel_mode", "nr", type=str) == "address"
+        (self.rb_parcel_address if address else self.rb_parcel_nr).setChecked(True)
+        self.rb_parcel_address.toggled.connect(self._parcel_mode_changed)
+        self._parcel_mode_changed()
         return w
+
+    def _parcel_mode_changed(self, *_) -> None:
+        address = self.rb_parcel_address.isChecked()
+        self.box_parcel_nr.setVisible(not address)
+        self.box_parcel_address.setVisible(address)
+        QgsSettings().setValue(f"{SETTINGS}/parcel_mode", "address" if address else "nr")
+        self.changed.emit()
 
     def _obreb_changed(self, *_):
         name = self.txt_obreb.text().strip()
@@ -820,18 +930,22 @@ class ScopePicker(QWidget):
         tab = self.TABS[self.tabs.currentIndex()]
         if tab == "teryt":
             return Scope("teryt", teryt=normalize_teryt(self.teryt.get_resolved_teryt()),
-                         precise=self.chk_precise.isChecked())
+                         precise=self.chk_precise.isChecked(),
+                         touching=self.chk_touching.isChecked())
         if tab == "map":
             s = Scope(self.map_mode())
             s.rect = self.drawn_rect if s.kind == "rect" else None
             s.geom = self.drawn_polygon if s.kind == "polygon" else None
             return s
         if tab == "layer":
-            s = Scope("layer", selected_only=self.chk_selected.isChecked())
+            s = Scope("layer", selected_only=self.chk_selected.isChecked(),
+                      buffer=float(self.spin_buffer.value()))
             s.layer = self.cmb_layer.currentLayer()
             return s
         if tab == "ids":
             return Scope("ids", ids=self.ids())
+        if self.rb_parcel_address.isChecked():
+            return Scope("address", address=self.txt_address.text().strip())
         return Scope("obreb", obreb=self.txt_obreb.text().strip(), nr=self.txt_nr.text().strip())
 
 

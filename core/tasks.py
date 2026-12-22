@@ -10,9 +10,11 @@ Zadania w tle. Cała praca sieciowa wtyczki odbywa się tutaj, nigdy w wątku in
 import contextlib
 import os
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Optional
 
+import requests
 from qgis.core import QgsGeometry, QgsRectangle, QgsTask
 from qgis.PyQt.QtCore import pyqtSignal
 
@@ -37,12 +39,15 @@ class Query:
     `rect` (EPSG:2180) – zasięg zapytania; pozwala podzielić je na kafle, gdy
     serwer zgłosi więcej obiektów niż jedna strona. `extra_filter` – część
     filtra niezależna od położenia (np. kod TERYT), dokładana do każdego kafla.
+    `touching` – przy przycięciu zostają też obiekty tylko styczne do `clip_geom`
+    (domyślnie nie: obiekt musi mieć część wewnątrz – layers.keeper).
     """
     filter_xml: str
     clip_geom: Optional[QgsGeometry] = None
     label: str = ""
     rect: Optional[QgsRectangle] = None
     extra_filter: str = ""
+    touching: bool = False
 
 
 @dataclass
@@ -179,25 +184,39 @@ class WfsDownloadTask(QgsTask):
 
     def _run_query(self, query: Query, qi: int, n: int) -> list:
         total = {"n": -1}
+        keep = layers.keeper(query.clip_geom, query.touching)   # raz na zapytanie, nie na stronę
 
         def on_total(matched):
             if self.size_limit and matched > self.size_limit:
                 raise TooLarge(matched)
             total["n"] = matched
 
+        # Czy błąd dotyczył zapytania z dokładnym filtrem (wielokąt, głębokość 0)? Tylko wtedy
+        # wolno pobrać zakres od nowa prostokątem; błąd na kaflu (BBOX) to zwykły błąd zapytania –
+        # ponowne pobieranie całości dublowałoby obiekty już zapisane w trakcie.
+        exact_failed = {"v": False}
+
         def fetch(exact: bool) -> list:
             def flt(rect, depth):
                 return query.filter_xml if (depth == 0 and exact) else self._tile_filter(query, rect)
 
-            def request(rect, depth, start, count):
-                return self.client.page(flt(rect, depth), start, count, self.attributes)
+            def guarded(call, rect, depth):
+                try:
+                    return call(flt(rect, depth))
+                except Exception:
+                    if depth == 0 and exact:
+                        exact_failed["v"] = True
+                    raise
 
-            def hits(rect, depth):
+            def request(rect, depth, start, count):
+                return guarded(lambda f: self.client.page(f, start, count, self.attributes), rect, depth)
+
+            def hits(rect, depth):    # błąd hits TileFetcher pomija (dzieli po pełnych stronach)
                 return self.client.hits(flt(rect, depth))
 
             def sink(features):
                 # przycięcie do zakresu od razu, żeby na mapę trafiało tylko to, co zostanie
-                kept = layers.clip(features, query.clip_geom)
+                kept = layers.clip_with(features, keep)
                 self._buffer.extend(kept)
                 self.result.count += len(kept)
                 self._flush()
@@ -212,14 +231,18 @@ class WfsDownloadTask(QgsTask):
 
         try:
             features = fetch(exact=True)
-        except RuntimeError as exc:
-            # Usługa bez obsługi fes:Intersects z wielokątem → prostokąt + przycięcie u nas
-            if "Intersects" not in query.filter_xml or query.rect is None or query.clip_geom is None:
+        except (RuntimeError, requests.HTTPError) as exc:
+            # Usługa bez obsługi fes:Intersects z wielokątem (ExceptionReport albo odrzucenie
+            # zapytania kodem 4xx, np. 400/414) → prostokąt + przycięcie u nas
+            rejected = not isinstance(exc, requests.HTTPError) or (
+                exc.response is not None and 400 <= exc.response.status_code < 500)
+            if not rejected or not exact_failed["v"] or "Intersects" not in query.filter_xml \
+                    or query.rect is None or query.clip_geom is None:
                 raise
             log.warning(f"[Pobieranie] {self.source.label}: filtr wielokąta odrzucony ({exc}) – "
                         f"pobieram prostokąt otaczający i przycinam lokalnie")
             features = fetch(exact=False)
-        return layers.clip(features, query.clip_geom)
+        return layers.clip_with(features, keep)
 
     def _report(self, qi: int, n: int, done_in_query: int, matched: int = -1) -> None:
         self.count_changed.emit(self._prev + done_in_query)
@@ -337,48 +360,232 @@ class BoundaryTask(QgsTask):
         self.done.emit(self.geometry if ok else None)
 
 
+class LookupTask(QgsTask):
+    """
+    Krótkie zapytanie w tle (ULDK, geokodowanie): `fn(session)` w wątku roboczym,
+    `done(wynik)` w głównym – None przy błędzie (komunikat w `error`).
+    """
+    done = pyqtSignal(object)
+
+    def __init__(self, description: str, fn):
+        super().__init__(description, QgsTask.Flag.CanCancel)
+        self.fn = fn
+        self.session = net.make_session()
+        self.value = None
+        self.error = None
+
+    def run(self) -> bool:
+        try:
+            self.value = self.fn(self.session)
+        except Exception as exc:
+            self.error = exc
+            log.warning(f"[Wyszukiwanie] {self.description()}: {exc}")
+            return False
+        return True
+
+    def finished(self, ok: bool) -> None:
+        _close(self.session)
+        self.done.emit(self.value if ok else None)
+
+
+def parcel_at(x: float, y: float) -> "LookupTask":
+    """Identyfikator działki w punkcie (EPSG:2180) z ULDK; done('' gdy brak działki)."""
+    from . import uldk
+    return LookupTask(tr("ULDK: działka w punkcie"), lambda s: uldk.parcel_id_at(s, x, y))
+
+
+def address_search(text: str) -> "LookupTask":
+    """Punkty adresowe dla adresu z usługi geokodowania GUGiK; done([geocode.Address])."""
+    from . import geocode
+    return LookupTask(tr("Wyszukiwanie adresu: ") + text, lambda s: geocode.find(s, text))
+
+
 class SkorowidzSearchTask(QgsTask):
     """
     Szuka arkuszy w skorowidzu dla listy warstw (np. roczników) i geometrii.
-    `done(features, errors)`: features jak gml.read_typed, errors [(warstwa, komunikat)].
+    `requests` – [(warstwa albo kolekcja, rocznik)] z SkorowidzService.requests.
+    `done(features, errors)`: features jak gml.read_typed, errors [(rocznik albo warstwa, komunikat)].
     Rocznik, którego nie ma w usłudze, trafia do errors i nie przerywa reszty.
+
+    OGC API (paczki dla powiatu/województwa): link z `link_field` trafia do
+    `url_do_pobrania`, kod i nazwa jednostki do `godlo`; zostają jednostki, które mają
+    część wspólną z zakresem (nie tylko styczne). `code` (TERYT wybranej jednostki)
+    zawęża wynik do jej powiatów/województwa.
     """
     done = pyqtSignal(list, list)
 
-    def __init__(self, url: str, layer_names: list, geom: QgsGeometry):
+    def __init__(self, service, requests: list, geom: QgsGeometry, code: str = ""):
         super().__init__(tr("Wyszukiwanie w skorowidzu…"), QgsTask.Flag.CanCancel)
-        from ..wfs_index_client import WFSIndexClient
-        self.client = WFSIndexClient(url)
-        self.layer_names = list(layer_names)
-        self.filter_xml = self.client.build_spatial_filter(geom.asWkt())
+        self.service = service
+        self.requests = list(requests)
+        self.geom = QgsGeometry(geom)
+        self.code = code
+        if service.api == "ogc":
+            self.client = None
+            self.session = net.make_session()
+        else:
+            from ..wfs_index_client import WFSIndexClient
+            self.client = WFSIndexClient(service.url)
+            self.session = self.client.session
+            self.filter_xml = self.client.build_spatial_filter(geom.asWkt())
         self.features = []
         self.errors = []
 
     def run(self) -> bool:
-        n = len(self.layer_names)
-        for i, name in enumerate(self.layer_names):
+        n = len(self.requests)
+        cache = {}
+        for i, (name, year) in enumerate(self.requests):
             if self.isCanceled():
                 return False
             try:
-                found = gml.read_typed(self.client.download(self.filter_xml, name))
+                if self.client is not None:
+                    found = gml.read_typed(self.client.download(self.filter_xml, name))
+                else:
+                    if name not in cache:
+                        cache[name] = self._ogc_units(name)
+                    found = self._ogc_packages(cache[name], year)
                 for f in found:
                     f["layer"] = name      # rocznik z nazwy warstwy, gdy brak go w atrybutach
                 self.features.extend(found)
             except Exception as exc:
-                log.warning(f"[Skorowidz] {name}: {exc}")
-                self.errors.append((name, net.friendly(exc)))
+                log.warning(f"[Skorowidz] {name} {year}: {exc}")
+                self.errors.append((year or name, net.friendly(exc)))
             self.setProgress(100.0 * (i + 1) / n)
         return True
 
+    def _ogc_units(self, collection: str) -> list:
+        from . import ogc
+        found = ogc.items(self.session, self.service.url, collection, self.geom.boundingBox(),
+                          self.isCanceled)
+        return [f for f in found if _unit_in_scope(f, self.geom, self.code)]
+
+    def _ogc_packages(self, units: list, year: str) -> list:
+        field_name = self.service.link_field.format(year=year)
+        out = []
+        for f in units:
+            attrs = f["attrs"]
+            link = attrs.get(field_name)
+            if not link:
+                continue
+            code = _unit_code(attrs)
+            name = next((attrs[k] for k in ("nazwa_powiatu", "nazwa", "jpt_nazwa_") if attrs.get(k)), "")
+            # nazwa pliku ze ścieżki adresu: te same nazwy (1206.zip) mają różne roczniki i usługi
+            plik = "_".join(p for p in urllib.parse.urlsplit(link).path.split("/") if p)
+            extra = {"godlo": f"{code} {name}".strip(), "url_do_pobrania": link, "rok": year,
+                     "plik": plik, "konwersja": self.service.convert}
+            keep = {k: v for k, v in attrs.items() if not (isinstance(v, str) and v.startswith("http"))}
+            out.append({"geom": f["geom"], "attrs": {**keep, **extra}})
+        return out
+
     def finished(self, ok: bool) -> None:
-        _close(self.client.session)
+        _close(self.session)
         self.done.emit(self.features if ok else [], self.errors)
+
+
+def _unit_code(attrs: dict) -> str:
+    return str(attrs.get("teryt") or attrs.get("gid") or "")
+
+
+def _unit_in_scope(feature: dict, scope: QgsGeometry, code: str) -> bool:
+    """Jednostka z indeksu paczek należy do zakresu: po kodzie TERYT albo przez część wspólną."""
+    unit = _unit_code(feature["attrs"])
+    if code and unit:
+        # powiat ↔ wybrana gmina/powiat/województwo; województwo (2 cyfry) ↔ dowolna jednostka w nim
+        n = min(len(unit), len(code), 4)
+        return unit[:n] == code[:n]
+    g = feature["geom"]
+    if g is None or g.isEmpty():
+        return False
+    return g.intersects(scope) and not g.touches(scope)
+
+
+class PackageConvertTask(QgsTask):
+    """
+    Paczka ZIP z plikami GML (BDOT10k, BDOO, modele 3D) → jeden GeoPackage obok archiwum.
+    `done(path)` – ścieżka GPKG, pusty tekst przy błędzie lub anulowaniu.
+
+    mode „layers”: tabela na każdą klasę obiektów (BDOT10k, BDOO).
+    mode „3d”: wszystkie arkusze w jednej tabeli `layer`, geometria MultiPolygonZ (wyświetla ją
+    każda wersja QGIS, także widok 3D). Modele 3D GUGiK zapisują współrzędne jako
+    (wschód, północ), choć nagłówek deklaruje EPSG:2180 (północ, wschód) – osie bierzemy
+    tak, jak są w pliku (SWAP_COORDINATES=NO); układ złożony z wysokościami (nieznany
+    dla PROJ w LoD2) zastępujemy EPSG:2180.
+    """
+    done = pyqtSignal(str)
+
+    def __init__(self, zip_path: str, gpkg_path: str, mode: str, layer: str = "dane"):
+        super().__init__(tr("Przygotowanie warstw z paczki ") + os.path.basename(zip_path),
+                         QgsTask.Flag.CanCancel)
+        self.zip_path, self.gpkg_path, self.mode, self.layer = zip_path, gpkg_path, mode, layer
+        self.error = None
+
+    def _files(self) -> list:
+        from osgeo import gdal
+        out = []
+
+        def walk(p):
+            for n in sorted(gdal.ReadDir(p) or []):
+                q = f"{p}/{n}"
+                st = gdal.VSIStatL(q)
+                if st is not None and st.IsDirectory():
+                    walk(q)
+                elif n.lower().endswith((".gml", ".xml")):
+                    out.append(q)
+        walk(f"/vsizip/{self.zip_path}")
+        return out
+
+    def run(self) -> bool:
+        from osgeo import gdal
+        part = self.gpkg_path + ".part.gpkg"
+        try:
+            gdal.UseExceptions()
+            files = self._files()
+            if not files:
+                raise RuntimeError(tr("W archiwum nie ma plików GML."))
+            written = False
+            for i, path in enumerate(files):
+                if self.isCanceled():
+                    return False
+                opts = ["SWAP_COORDINATES=NO"] if self.mode == "3d" else []
+                src = gdal.OpenEx(path, gdal.OF_VECTOR, open_options=opts)
+                for li in range(src.GetLayerCount()):
+                    name = src.GetLayer(li).GetName()
+                    if src.GetLayer(li).GetFeatureCount() == 0:
+                        continue
+                    kw = dict(format="GPKG", layers=[name], dstSRS="EPSG:2180", reproject=False,
+                              layerName=self.layer if self.mode == "3d" else name)
+                    if self.mode == "3d":
+                        kw["geometryType"] = "MULTIPOLYGON25D"
+                    if written:
+                        kw["accessMode"] = "append"
+                    gdal.VectorTranslate(part, src, options=gdal.VectorTranslateOptions(**kw))
+                    written = True
+                src = None
+                self.setProgress(100.0 * (i + 1) / len(files))
+            if not written:
+                raise RuntimeError(tr("Paczka nie zawiera obiektów."))
+            os.replace(part, self.gpkg_path)
+            return True
+        except Exception as exc:
+            self.error = exc
+            return False
+        finally:
+            if os.path.exists(part):
+                with contextlib.suppress(OSError):
+                    os.remove(part)
+
+    def finished(self, ok: bool) -> None:
+        self.done.emit(self.gpkg_path if ok else "")
+
+
+REGIONS_CANCELED = "canceled"     # RegionsTask.done: errors == [REGIONS_CANCELED] – przerwane
 
 
 class RegionsTask(QgsTask):
     """
     Aktualna lista obrębów z ULDK dla jednostek ewidencyjnych gminy.
-    `done(key, obreby: list[(kod, nazwa)], errors: list[str])` w głównym wątku.
+    `done(key, obreby: list[(kod, nazwa)], errors: list[str])` w głównym wątku, zawsze –
+    po anulowaniu z pustą listą i errors == [REGIONS_CANCELED].
     """
     done = pyqtSignal(str, list, list)
 
@@ -402,6 +609,9 @@ class RegionsTask(QgsTask):
         return True
 
     def finished(self, result: bool) -> None:
+        # zawsze z odpowiedzią – także po anulowaniu, inaczej panel czekałby na nią bez końca
         _close(self.session)
         if result:
             self.done.emit(self.key, sorted(set(self.obreby)), self.errors)
+        else:
+            self.done.emit(self.key, [], [REGIONS_CANCELED])

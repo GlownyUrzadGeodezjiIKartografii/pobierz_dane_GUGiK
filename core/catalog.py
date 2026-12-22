@@ -15,6 +15,9 @@ PRG_ADRESY_URL = ("https://mapy.geoportal.gov.pl/wss/ext/wfs/"
                   "KrajowaIntegracjaNumeracjiAdresowej/adresyUlice/wfs")
 PRG_ADMIN_URL = "https://mapy.geoportal.gov.pl/wss/service/PZGIK/PRG/WFS/AdministrativeBoundaries"
 PRNG_URL = "https://mapy.geoportal.gov.pl/wss/service/PZGiK/PRNG/WFS/GeographicalNames"
+BDOT_NOWE_URL = "https://mapy.geoportal.gov.pl/wss/service/PZGIK/BDOT10k/WFS/NoweBudynki"
+BDOT_MASZTY_URL = "https://mapy.geoportal.gov.pl/wss/service/PZGIK/BDOT10k/WFS/MasztyStrefyWylaczone"
+SIATKI_URL = "https://mapy.geoportal.gov.pl/wss/service/PZGIK/mapy/WFS/SiatkiPodzialuArkuszowego"
 OPENDATA_URL = "https://opendata.geoportal.gov.pl/InneDane/latest_exports"
 
 # Pola EGiB do wyboru w ustawieniach (dotyczą tylko działek EGiB)
@@ -160,6 +163,33 @@ _PRG_LAYERS = [
     "W12_Przystan_morska",
 ]
 
+def _bdot(name: str, url: str, typename: str, geom_type: str) -> Source:
+    """BDOT10k: bez pola TERYT – prostokąt w zapytaniu i przycięcie do zakresu."""
+    return Source(label=f"{name} (BDOT10k)", group="BDOT10K", url=url, typename=typename,
+                  id_field="LOKALNYID", teryt_field="LOKALNYID", layer_name=name,
+                  geom_type=geom_type, geom_field="msGeometry", unique_field="LOKALNYID",
+                  clip_locally=True)
+
+
+# Nowe budynki w BDOT10k – osobna warstwa na rok pozyskania
+_BDOT_NOWE_YEARS = range(2025, 2017, -1)
+
+# Siatki podziału arkuszowego: nazwa na liście → warstwa usługi
+_SIATKI = [
+    ("Arkusze_100k_GUGiK-80", "Ark_100k_GUGIK80"), ("Arkusze_50k_WGS-84", "Ark_50k_WGS"),
+    ("Arkusze_50k_PL-1942", "Ark_50k_42"), ("Arkusze_10k_PL-1942", "Ark_10k_42"),
+    ("Arkusze_50k_PL-1965", "Ark_50k_65"), ("Arkusze_25k_PL-1965", "Ark_25k_65"),
+    ("Arkusze_10k_PL-1965", "Ark_10k_65"), ("Arkusze_50k_PL-1992", "Ark_50k_92"),
+    ("Arkusze_10k_PL-1992", "Ark_10k_92"),
+]
+
+
+def _siatka(name: str, layer: str) -> Source:
+    return Source(label=f"{name} (Siatki)", group="SIATKI", url=SIATKI_URL, typename=f"ms:{layer}",
+                  id_field="GODLO", teryt_field="GODLO", layer_name=name, geom_field="msGeometry",
+                  unique_field="GODLO", clip_locally=True)
+
+
 _PRNG_LAYERS = [
     "O1_UrzedoweNazwyObiektowFizjograficznych", "O2_ZestandaryzowaneNazwyObiektowFizjograficznych",
     "O3_PozostaleNazwyObiektowFizjograficznych", "M1_UrzedoweNazwyMiejscowosci",
@@ -183,6 +213,10 @@ SOURCES = [
            split_lines_polygons=True),
     *[_prng(n) for n in _PRNG_LAYERS],
     *[_prg(n) for n in _PRG_LAYERS],
+    *[_bdot(f"Nowe_budynki_{y}", BDOT_NOWE_URL, f"ms:bud_{y}", "MultiPolygon") for y in _BDOT_NOWE_YEARS],
+    _bdot("Strefy_wylaczone_turbin", BDOT_MASZTY_URL, "ms:Strefy_wylaczone", "MultiPolygon"),
+    _bdot("Turbiny_wiatrowe", BDOT_MASZTY_URL, "ms:Turbiny_wiatrowe", "Point"),
+    *[_siatka(n, layer) for n, layer in _SIATKI],
 ]
 
 SOURCES_BY_LABEL = {s.label: s for s in SOURCES}

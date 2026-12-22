@@ -10,7 +10,7 @@ from qgis.core import (
     QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeatureSink, QgsProcessing,
     QgsProcessingAlgorithm, QgsProcessingException, QgsProcessingParameterBoolean,
     QgsProcessingParameterEnum, QgsProcessingParameterFeatureSink,
-    QgsProcessingParameterFeatureSource, QgsProcessingParameterField,
+    QgsProcessingParameterFeatureSource, QgsProcessingParameterField, QgsProcessingParameterNumber,
     QgsProcessingParameterString, QgsWkbTypes,
 )
 from qgis.PyQt.QtGui import QIcon
@@ -144,6 +144,7 @@ class _StylePostProcessor:
 class DownloadTeryt(_DownloadAlgorithm):
     TERYT = "TERYT"
     PRECISE = "PRECISE"
+    TOUCHING = "TOUCHING"
 
     def name(self):
         return "pobierz_teryt"
@@ -154,7 +155,9 @@ class DownloadTeryt(_DownloadAlgorithm):
     def shortHelpString(self):
         return tr("Pobiera obiekty z usługi WFS GUGiK dla województwa (2 cyfry), powiatu (4), "
                   "gminy (7, np. 1465011) lub obrębu (np. 146501_1.0001). Granica jednostki "
-                  "pochodzi z PRG. Dla całych województw EGiB i RCN lepiej użyć paczek opendata "
+                  "pochodzi z PRG. Wynik to obiekty leżące w jednostce lub częściowo w niej; obiekty "
+                  "tylko styczne do granicy (np. sąsiednie gminy) – po zaznaczeniu opcji „Dołącz obiekty "
+                  "styczne”. Dla całych województw EGiB i RCN lepiej użyć paczek opendata "
                   "z panelu wtyczki.")
 
     def initAlgorithm(self, config=None):
@@ -162,11 +165,14 @@ class DownloadTeryt(_DownloadAlgorithm):
         self.addParameter(QgsProcessingParameterString(self.TERYT, tr("Kod TERYT")))
         self.addParameter(QgsProcessingParameterBoolean(
             self.PRECISE, tr("Dokładna granica (wolniej; bez tego – prostokąt otaczający + kod TERYT)"),
-            defaultValue=True))
+            defaultValue=False))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.TOUCHING, tr("Dołącz obiekty styczne do granicy (np. sąsiednie jednostki)"),
+            defaultValue=False))
         self._add_output_param()
 
     def _queries(self, source, parameters, context, feedback):
-        teryt = self.parameterAsString(parameters, self.TERYT, context).strip()
+        teryt = scope_mod.normalize_teryt(self.parameterAsString(parameters, self.TERYT, context))
         if not teryt:
             raise QgsProcessingException(tr("Podaj kod TERYT."))
         if len(teryt) == 2 and source.opendata:
@@ -178,13 +184,15 @@ class DownloadTeryt(_DownloadAlgorithm):
             raise QgsProcessingException(tr("Nie udało się pobrać granicy z PRG – sprawdź kod TERYT: ")
                                          + teryt)
         precise = self.parameterAsBoolean(parameters, self.PRECISE, context)
-        return [scope_mod.teryt_query(source, teryt, boundary, precise=precise)]
+        touching = self.parameterAsBoolean(parameters, self.TOUCHING, context)
+        return [scope_mod.teryt_query(source, teryt, boundary, precise=precise, touching=touching)]
 
 
 # ====================================================================== warstwa
 
 class DownloadLayer(_DownloadAlgorithm):
     INPUT = "INPUT"
+    BUFFER = "BUFFER"
 
     def name(self):
         return "pobierz_warstwa"
@@ -193,15 +201,19 @@ class DownloadLayer(_DownloadAlgorithm):
         return tr("Pobierz dla zasięgu warstwy")
 
     def shortHelpString(self):
-        return tr("Pobiera obiekty przecinające poligony warstwy wejściowej (każdy poligon to osobne "
-                  "zapytanie). Wynik jest przycięty dokładnie do poligonów. „Tylko zaznaczone” "
+        return tr("Pobiera obiekty przecinające obiekty warstwy wejściowej – poligony, linie lub punkty "
+                  "(każdy obiekt to osobne zapytanie). Bufor [m] poszerza zakres, np. działki w pasie "
+                  "50 m od drogi. Wynik jest przycięty dokładnie do zakresu. „Tylko zaznaczone” "
                   "w parametrze warstwy ogranicza zakres do zaznaczonych obiektów.")
 
     def initAlgorithm(self, config=None):
         self._add_source_param()
         self.addParameter(QgsProcessingParameterFeatureSource(
-            self.INPUT, tr("Zasięg (warstwa poligonowa)"),
-            [QgsProcessing.SourceType.TypeVectorPolygon]))
+            self.INPUT, tr("Zasięg (poligony, linie lub punkty)"),
+            [QgsProcessing.SourceType.TypeVectorAnyGeometry]))
+        self.addParameter(QgsProcessingParameterNumber(
+            self.BUFFER, tr("Bufor [m]"), QgsProcessingParameterNumber.Type.Double,
+            defaultValue=0.0, minValue=0.0, maxValue=10000.0))
         self._add_output_param()
 
     def _queries(self, source, parameters, context, feedback):
@@ -217,6 +229,7 @@ class DownloadLayer(_DownloadAlgorithm):
             if src.sourceCrs() != CRS_2180:
                 g.transform(xform)
             geoms.append(g)
+        geoms = scope_mod.scope_geometries(geoms, self.parameterAsDouble(parameters, self.BUFFER, context))
         if len(geoms) > 100:
             feedback.pushWarning(tr("Obiektów zasięgu: ") + str(len(geoms))
                                  + tr(" – każdy to osobne zapytanie, może to potrwać."))

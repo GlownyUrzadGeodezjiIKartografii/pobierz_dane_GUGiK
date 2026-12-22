@@ -55,19 +55,50 @@ def apply_style(layer, name: Optional[str]) -> None:
 
 # ---------------------------------------------------------------- obiekty → warstwa
 
-def clip(features: list, geom: Optional[QgsGeometry]) -> list:
-    """Zostawia obiekty przecinające `geom` (filtr lokalny po zapytaniu BBOX)."""
+# Obiekt „w zakresie” = ma część wewnątrz zakresu pomniejszonego o tyle metrów. Odpadają
+# obiekty tylko styczne do granicy (sąsiednie gminy, powiaty, obręby z PRG mają z nią
+# wspólne wierzchołki) i działki sąsiadów nachodzące na granicę PRG o ułamki m²
+# (geometrie EGiB i PRG nie są ze sobą uzgodnione co do centymetra).
+TOUCH_TOLERANCE = 0.5
+
+
+def keeper(geom: Optional[QgsGeometry], touching: bool = False):
+    """
+    Funkcja QgsGeometry → bool: czy obiekt zostaje po przycięciu do `geom`; None, gdy bez przycinania.
+    touching=False – obiekt musi mieć część wewnątrz zakresu (wnętrze z tolerancją TOUCH_TOLERANCE),
+    touching=True  – wystarczy, że dotyka zakresu (także obiekty styczne do granicy).
+    Geometria przygotowana raz – szybkie sprawdzanie tysięcy obiektów względem granicy gminy.
+    """
     if geom is None or geom.isEmpty():
-        return features
-    # geometria przygotowana raz – szybkie sprawdzanie tysięcy obiektów względem granicy gminy
-    engine = QgsGeometry.createGeometryEngine(geom.constGet())
+        return None
+    area = geom
+    if not touching and QgsWkbTypes.geometryType(geom.wkbType()) == GEOM_POLYGON:
+        inner = geom.buffer(-TOUCH_TOLERANCE, 4)
+        if inner is not None and not inner.isNull() and not inner.isEmpty():
+            area = inner          # zakres węższy niż 2 × tolerancja – zostaje cały
+    engine = QgsGeometry.createGeometryEngine(area.constGet())
     engine.prepareGeometry()
+
+    def keep(g: QgsGeometry, _area=area) -> bool:   # _area: geometria żyje tak długo jak silnik
+        return not g.isNull() and engine.intersects(g.constGet())
+    return keep
+
+
+def clip_with(features: list, keep) -> list:
+    """Zostawia obiekty, dla których `keep` (z keeper) zwraca True; keep=None – wszystkie."""
+    if keep is None:
+        return features
     out = []
     for f in features:
         g = f["geom"] if isinstance(f["geom"], QgsGeometry) else QgsGeometry.fromWkt(f["geom"])
-        if not g.isNull() and engine.intersects(g.constGet()):
+        if keep(g):
             out.append(f)
     return out
+
+
+def clip(features: list, geom: Optional[QgsGeometry], touching: bool = False) -> list:
+    """Obiekty w zakresie `geom` (filtr lokalny po zapytaniu BBOX); patrz keeper."""
+    return clip_with(features, keeper(geom, touching))
 
 
 def split_lines_polygons(features: list) -> dict:
@@ -359,6 +390,7 @@ class Prepared:
     fields: QgsFields
     features: list          # QgsFeature w schemacie `fields`
     keys: list              # wartość pola unikalnego dla każdego obiektu (albo None)
+    geom_type: str = ""     # typ geometrii, dla którego przygotowano obiekty (np. MultiPolygon)
 
 
 def prepare(features: list, geom_type: str, numeric: Optional[dict] = None,
@@ -373,12 +405,37 @@ def prepare(features: list, geom_type: str, numeric: Optional[dict] = None,
     out = make_features(features, fields, is_multi, unique_field, label=label)
     idx = fields.indexOf(unique_field) if unique_field else -1
     keys = [f.attribute(idx) for f in out] if idx >= 0 else [None] * len(out)
-    return Prepared(fields, out, keys)
+    return Prepared(fields, out, keys, geom_type)
 
 
 def _same_schema(a: QgsFields, b: QgsFields) -> bool:
     return a.count() == b.count() and all(
         a.at(i).name() == b.at(i).name() and a.at(i).type() == b.at(i).type() for i in range(a.count()))
+
+
+def _fit_prepared(layer_fields: QgsFields, pk: set, prepared: Prepared) -> Optional[list]:
+    """
+    Obiekty z `prepared` w schemacie warstwy albo None, gdy schematy się różnią.
+    Warstwa GeoPackage ma dodatkowo klucz (fid) – obiekty dostają w tym miejscu puste
+    pole (wartość nada dostawca); geometria i atrybuty są przepisywane bez parsowania.
+    """
+    if not pk:
+        return prepared.features if _same_schema(layer_fields, prepared.fields) else None
+    rest = QgsFields()
+    for i in range(layer_fields.count()):
+        if i not in pk:
+            rest.append(layer_fields.at(i))
+    if not _same_schema(rest, prepared.fields):
+        return None
+    out = []
+    n = layer_fields.count()
+    for f in prepared.features:
+        values = iter(f.attributes())
+        feat = QgsFeature(layer_fields)
+        feat.setGeometry(f.geometry())
+        feat.setAttributes([None if i in pk else next(values) for i in range(n)])
+        out.append(feat)
+    return out
 
 
 def schema_for(features: list, numeric: Optional[dict] = None) -> QgsFields:
@@ -439,11 +496,14 @@ def write(features: list, layer_name: str, geom_type: str,
         add_to_project(vl, project, group)
 
     pk = set(vl.dataProvider().pkAttributeIndexes())
-    if prepared is not None and not pk and _same_schema(vl.fields(), prepared.fields) \
-            and QgsWkbTypes.isMultiType(vl.wkbType()):
+    ready = None
+    if prepared is not None and QgsWkbTypes.isMultiType(vl.wkbType()) == QgsWkbTypes.isMultiType(
+            QgsWkbTypes.parseType(prepared.geom_type or "MultiPolygon")):
+        ready = _fit_prepared(vl.fields(), pk, prepared)
+    if ready is not None:
         # szybka ścieżka: obiekty gotowe z wątku roboczego, tu tylko duplikaty i dodanie
         out, new_keys = [], set()
-        for f, k in zip(prepared.features, prepared.keys):
+        for f, k in zip(ready, prepared.keys):
             if k in (None, ""):
                 out.append(f)
             elif k not in seen and k not in new_keys:
@@ -601,10 +661,12 @@ def _style_for_file(name: str) -> str:
     return base.split(".")[0].lower()
 
 
-def add_package(path: str, load_style: bool = True, output: Optional["Output"] = None) -> list:
+def add_package(path: str, load_style: bool = True, output: Optional["Output"] = None,
+                group: str = "") -> list:
     """
     Dodaje do projektu pobraną paczkę: .parquet albo .gpkg.zip (rozpakowuje,
     wczytuje wszystkie warstwy). Zwraca listę dodanych warstw.
+    `group` – podgrupa w „GUGiK” (np. paczka BDOT10k z kilkudziesięcioma warstwami).
     """
     added = []
     if path.lower().endswith(".zip"):
@@ -639,6 +701,7 @@ def add_package(path: str, load_style: bool = True, output: Optional["Output"] =
         sources = [(path, os.path.basename(path))]
 
     prefix = output.prefix if output is not None else ""
+    subgroup = "_".join(p for p in (prefix, group) if p)
     for uri, name in sources:
         shown = output.layer_name(name) if output is not None else name
         vl = QgsVectorLayer(uri, shown, "ogr")
@@ -647,7 +710,7 @@ def add_package(path: str, load_style: bool = True, output: Optional["Output"] =
             continue
         if load_style:
             apply_style(vl, _style_for_file(name))
-        add_to_project(vl, subgroup=prefix)
+        add_to_project(vl, subgroup=subgroup)
         added.append(vl)
         log.success(f"[Paczka] Dodano warstwę: {name}")
     return added

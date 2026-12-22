@@ -4,6 +4,11 @@ HTTP dla całej wtyczki.
 
 Jedna sesja `requests` z ponawianiem. Jeśli w QGIS (Ustawienia → Opcje → Sieć)
 włączono serwer proxy, sesja go używa.
+
+Ponawianie jest w jednym miejscu – w adapterze sesji (urllib3 Retry): zerwane
+połączenie, przekroczony czas odczytu oraz odpowiedzi 429/5xx. Wcześniej `get()`
+miał jeszcze własną pętlę prób, więc oba mechanizmy mnożyły się (do 12 zapytań
+po 180 s przy zawieszonym serwerze).
 """
 import re
 import time
@@ -17,13 +22,12 @@ from .i18n import tr
 
 MAX_RETRIES = 3
 USER_AGENT = "QGIS-PobierzDaneGUGiK"
+CONNECT_TIMEOUT = 20     # s – nawiązanie połączenia; czas odczytu podaje wywołujący
 
 try:
     from urllib3.util.retry import Retry
-    from urllib3.exceptions import RemoteDisconnected
 except ImportError:  # bardzo stare środowiska
     from requests.packages.urllib3.util.retry import Retry  # type: ignore
-    RemoteDisconnected = ConnectionError
 
 
 def _proxy_url(scheme: str, host: str, port, user: str, secret: str) -> str:
@@ -40,7 +44,7 @@ def _qgis_proxies() -> dict:
     """
     Proxy z ustawień sieci QGIS w formacie `requests`; {} gdy wyłączone albo
     „systemowe” (wtedy `requests` sam czyta proxy systemu / zmiennych środowiska).
-    Najpierw QgsNetworkAccessManager (tak samo w QGIS 3.40 i 4), a gdy go
+    Najpierw QgsNetworkAccessManager (tak samo w QGIS 3 i 4), a gdy go
     nie ma – wpisy proxy/* w ustawieniach.
     """
     try:
@@ -87,7 +91,13 @@ def _qgis_proxies() -> dict:
 
 
 def make_session() -> requests.Session:
-    """Sesja z ponawianiem dla 429/5xx i proxy z ustawień QGIS."""
+    """
+    Sesja z ponawianiem (MAX_RETRIES razy: błąd połączenia, przekroczony czas,
+    429/5xx – z rosnącą przerwą) i proxy z ustawień QGIS. Połączenia są
+    utrzymywane między zapytaniami (keep-alive) – setki kafli jednego pobrania
+    nie nawiązują za każdym razem nowego połączenia TLS. Połączenie zerwane
+    przez serwer w czasie bezczynności jest po prostu ponawiane.
+    """
     session = requests.Session()
     try:
         retry = Retry(total=MAX_RETRIES, backoff_factor=1,
@@ -100,9 +110,8 @@ def make_session() -> requests.Session:
     adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
-    # Nagłówki jak w 1.3 (Content-Type zostaje dla zgodności z dotychczasowymi serwerami)
-    session.headers.update({"User-Agent": USER_AGENT, "Content-Type": "application/xml",
-                            "Connection": "close"})
+    # Content-Type zostaje jak w 1.3 (zgodność z dotychczasowymi serwerami)
+    session.headers.update({"User-Agent": USER_AGENT, "Content-Type": "application/xml"})
     proxies = _qgis_proxies()
     if proxies:
         session.proxies.update(proxies)
@@ -111,26 +120,18 @@ def make_session() -> requests.Session:
 
 def get(session: requests.Session, url: str, params: dict = None,
         timeout: int = 180) -> requests.Response:
-    """GET z ponawianiem przy zerwanym połączeniu lub przekroczeniu czasu."""
+    """GET; ponawianie robi adapter sesji (make_session). `timeout` – czas odczytu w s."""
     full_url = f"{url}?{urllib.parse.urlencode(params)}" if params else url
     log.info(f"[NET] GET {full_url}")
-    for attempt in range(MAX_RETRIES):
-        try:
-            t0 = time.time()
-            resp = session.get(full_url, timeout=timeout)
-            resp.raise_for_status()
-            log.info(f"[NET] {resp.status_code} {time.time() - t0:.1f}s "
-                     f"{len(resp.content)}B (próba {attempt + 1}/{MAX_RETRIES})")
-            return resp
-        except (requests.ConnectionError, requests.Timeout, RemoteDisconnected) as exc:
-            if attempt == MAX_RETRIES - 1:
-                log.error(f"[NET] Błąd po {MAX_RETRIES} próbach: {exc}")
-                raise
-            wait = (attempt + 1) * 2
-            log.warning(f"[NET] {type(exc).__name__} – ponawianie za {wait}s "
-                        f"(próba {attempt + 1}/{MAX_RETRIES})")
-            time.sleep(wait)
-    raise RuntimeError("Nieoczekiwany koniec pętli ponawiania")
+    t0 = time.monotonic()
+    try:
+        resp = session.get(full_url, timeout=(min(CONNECT_TIMEOUT, timeout), timeout))
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        log.error(f"[NET] Błąd po {time.monotonic() - t0:.1f}s: {exc}")
+        raise
+    log.info(f"[NET] {resp.status_code} {time.monotonic() - t0:.1f}s {len(resp.content)}B")
+    return resp
 
 
 def friendly(exc: BaseException) -> str:

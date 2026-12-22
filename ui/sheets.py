@@ -30,7 +30,7 @@ from ..qt_compat import FIELD_DOUBLE, FIELD_INT, FIELD_STRING
 
 # Atrybuty, z których bierzemy „typ” arkusza (pierwszy niepusty)
 TYPE_FIELDS = ("kolor", "char_przestrz", "format", "typ_danych", "rodzaj", "typ")
-YEAR_FIELDS = ("akt_rok", "rok", "rok_pomiaru")
+YEAR_FIELDS = ("akt_rok", "rok", "rok_pomiaru", "aktualnosc")
 SIZE_FIELDS = ("wlk_pliku_mb", "wielkosc_mb", "rozmiar_mb")
 URL_FIELDS = ("url_do_pobrania", "URL_GML", "url")
 COL_CHECK, COL_NAME, COL_YEAR, COL_TYPE, COL_SIZE = range(5)
@@ -84,6 +84,8 @@ class Sheet:
 
     @property
     def file_name(self) -> str:
+        if self.attrs.get("plik"):        # paczki OGC API – nazwa unikalna dla rocznika i usługi
+            return str(self.attrs["plik"])
         return self.url.rsplit("/", 1)[-1].split("?")[0] if self.url else ""
 
 

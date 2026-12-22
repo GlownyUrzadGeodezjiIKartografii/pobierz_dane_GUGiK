@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-Wspólne stałe i drobne różnice QGIS 3.40+ (Qt5) ↔ QGIS 4 (Qt6).
+Wspólne stałe i drobne różnice QGIS 3.30+ (Qt5) ↔ QGIS 4 (Qt6).
 
-Od wersji 1.9.10 minimalna wersja to QGIS 3.40 LTR, więc enumy Qgis.*
-i QMetaType działają tak samo w obu wersjach. Zostały tylko dwie
-różnice samego Qt: miejsce QAction i sygnatura QDomDocument.setContent.
+Minimalna wersja to QGIS 3.30. Różnice, które trzeba tu wyrównać:
+  • typ pola QgsField: QMetaType.Type od QGIS 3.38, wcześniej QVariant.Type
+    (podanie QMetaType w 3.30–3.36 kończy się „QgsField(): unexpected type 'Type'”),
+  • Qgis.LayerFilter od QGIS 3.34, wcześniej QgsMapLayerProxyModel.PolygonLayer,
+  • miejsce QAction i sygnatura QDomDocument.setContent (Qt5 ↔ Qt6).
 """
 from qgis.core import Qgis
 from qgis.PyQt.QtCore import QMetaType
 from qgis.PyQt.QtXml import QDomDocument
+
+QGIS_338 = Qgis.QGIS_VERSION_INT >= 33800
 
 # ---------------------------------------------------------------- QAction
 try:  # Qt6 (oraz nowsze QGIS 3 udostępniające alias)
@@ -17,14 +21,22 @@ except ImportError:  # Qt5
     from qgis.PyQt.QtWidgets import QAction  # noqa: F401
 
 # ------------------------------------------------------- typy pól (QgsField)
-# Od QGIS 3.40 (minimalna wersja wtyczki) QgsField przyjmuje QMetaType.Type,
-# a enumy geometrii i warstw są w przestrzeni Qgis.* – tak samo jak w QGIS 4.
-FIELD_STRING = QMetaType.Type.QString
-FIELD_DOUBLE = QMetaType.Type.Double
-FIELD_INT = QMetaType.Type.Int
-FIELD_LONGLONG = QMetaType.Type.LongLong
-FIELD_UINT = QMetaType.Type.UInt
-FIELD_ULONGLONG = QMetaType.Type.ULongLong
+# QgsField(nazwa, typ) i QgsField.type(): od QGIS 3.38 QMetaType.Type, wcześniej QVariant.Type.
+if QGIS_338:
+    FIELD_STRING = QMetaType.Type.QString
+    FIELD_DOUBLE = QMetaType.Type.Double
+    FIELD_INT = QMetaType.Type.Int
+    FIELD_LONGLONG = QMetaType.Type.LongLong
+    FIELD_UINT = QMetaType.Type.UInt
+    FIELD_ULONGLONG = QMetaType.Type.ULongLong
+else:  # QGIS 3.30–3.36 (zawsze Qt5)
+    from qgis.PyQt.QtCore import QVariant
+    FIELD_STRING = QVariant.String
+    FIELD_DOUBLE = QVariant.Double
+    FIELD_INT = QVariant.Int
+    FIELD_LONGLONG = QVariant.LongLong
+    FIELD_UINT = QVariant.UInt
+    FIELD_ULONGLONG = QVariant.ULongLong
 FIELD_INTEGER_TYPES = (FIELD_INT, FIELD_LONGLONG, FIELD_UINT, FIELD_ULONGLONG)
 
 # ------------------------------------------------------- geometrie i warstwy
@@ -34,7 +46,13 @@ GEOM_POINT = Qgis.GeometryType.Point
 WKB_POLYGON = Qgis.WkbType.Polygon
 WKB_MULTIPOLYGON = Qgis.WkbType.MultiPolygon
 LAYER_VECTOR = Qgis.LayerType.Vector
-LAYER_FILTER_POLYGON = Qgis.LayerFilter.PolygonLayer
+if hasattr(Qgis, "LayerFilter"):  # QGIS 3.34+
+    LAYER_FILTER_POLYGON = Qgis.LayerFilter.PolygonLayer
+    LAYER_FILTER_GEOMETRY = Qgis.LayerFilter.HasGeometry
+else:  # QGIS 3.30–3.32
+    from qgis.core import QgsMapLayerProxyModel
+    LAYER_FILTER_POLYGON = QgsMapLayerProxyModel.PolygonLayer
+    LAYER_FILTER_GEOMETRY = QgsMapLayerProxyModel.HasGeometry
 
 
 # ------------------------------------------------------------- QDomDocument

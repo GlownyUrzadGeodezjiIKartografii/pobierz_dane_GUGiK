@@ -83,6 +83,7 @@ class PD_GUGiK:
         self.pluginIsActive = False
         self.dockwidget = None
         self.provider = None
+        self.quick_parcel = None     # działka wskazana na mapie (osobna ikona)
 
     # noinspection PyMethodMayBeStatic
 
@@ -182,7 +183,22 @@ class PD_GUGiK:
             text=i18n.tr('Pobierz dane GUGiK'),
             callback=self.run,
             parent=self.iface.mainWindow())
+        self.parcel_action = self.add_action(
+            os.path.join(os.path.dirname(__file__), 'icons', 'dzialka_punkt.svg'),
+            text=i18n.tr('Pobierz działkę wskazaną na mapie'),
+            callback=self.pick_parcel,
+            status_tip=i18n.tr('Kliknij działkę na mapie: identyfikator z ULDK, dane z usługi zbiorczej EGiB'),
+            parent=self.iface.mainWindow())
+        self.parcel_action.setCheckable(True)
         self.initProcessing()
+
+    def pick_parcel(self):
+        """Ikona „działka z mapy”: narzędzie mapy bez otwierania panelu."""
+        from .ui.quick_parcel import QuickParcel
+        if self.quick_parcel is None:
+            self.quick_parcel = QuickParcel(self.iface)
+        self.parcel_action.setChecked(True)
+        self.quick_parcel.activate(self.parcel_action)
 
     def initProcessing(self):
         """Algorytmy w Przyborniku Processing (Pobierz dane GUGiK)."""
@@ -221,6 +237,9 @@ class PD_GUGiK:
             from qgis.core import QgsApplication
             QgsApplication.processingRegistry().removeProvider(self.provider)
             self.provider = None
+        if self.quick_parcel is not None:
+            self.quick_parcel.shutdown()
+            self.quick_parcel = None
         for action in self.actions:
             self.iface.removePluginVectorMenu(self.menu, action)
             self.iface.removeToolBarIcon(action)

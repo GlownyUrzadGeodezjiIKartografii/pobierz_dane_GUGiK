@@ -1,6 +1,6 @@
 # ![ikona](icon.png) Pobierz dane GUGiK
 
-Wtyczka QGIS do pobierania danych z usług Głównego Urzędu Geodezji i Kartografii: działek i budynków z EGiB, cen transakcyjnych z RCN, granic i adresów z PRG, nazw geograficznych z PRNG, plików ortofotomapy, LIDAR i NMT ze skorowidzów oraz danych z powiatowych usług WFS zgłoszonych do EZiUDP.
+Wtyczka QGIS do pobierania danych z usług Głównego Urzędu Geodezji i Kartografii: działek i budynków z EGiB, cen transakcyjnych z RCN, granic i adresów z PRG, nazw geograficznych z PRNG, nowych budynków i turbin wiatrowych z BDOT10k, siatek arkuszowych, plików ortofotomapy, LIDAR i NMT ze skorowidzów, paczek BDOT10k, BDOO i modeli 3D budynków i drzew oraz danych z powiatowych usług WFS zgłoszonych do EZiUDP.
 
 Wtyczka prowadzi przez trzy kroki – **co pobrać → skąd → jak zapisać** – i pobiera dane w tle, więc QGIS nie zamarza nawet przy dużych zakresach.
 
@@ -10,8 +10,10 @@ Wtyczka prowadzi przez trzy kroki – **co pobrać → skąd → jak zapisać** 
 
 ## Wymagania
 
-- QGIS **3.40 LTR** lub nowszy, w tym **QGIS 4** (Qt6)
+- QGIS **3.30** lub nowszy, w tym **QGIS 4** (Qt6)
 - dostęp do internetu; serwer proxy ustawiony w QGIS (*Ustawienia → Opcje → Sieć*) jest używany automatycznie
+- dane obejmują wyłącznie obszar Polski
+- biblioteka `requests` (dostarczana z QGIS); opcjonalnie `defusedxml` (bezpieczniejsze czytanie XML) i `pysocks` (tylko dla proxy SOCKS5) – na Windows z *OSGeo4W Shell*: `python -m pip install defusedxml pysocks`
 - interfejs po polsku albo po angielsku – według języka QGIS (każdy język inny niż polski dostaje wersję angielską)
 
 ## Instalacja
@@ -30,7 +32,10 @@ Zaznacz warstwy na liście albo wpisz fragment nazwy w polu wyszukiwania.
 | RCN | działki, budynki i lokale z cenami transakcyjnymi |
 | PRG | punkty adresowe, ulice, place, granice jednostek administracyjnych i ewidencyjnych, granice morskie |
 | PRNG | urzędowe i pozostałe nazwy miejscowości oraz obiektów fizjograficznych |
-| Skorowidze | ortofotomapa, prawdziwa ortofotomapa, LIDAR, NMT i NMPT (KRON86 i EVRF2007) |
+| BDOT10k | nowe budynki (2018–2025), turbiny wiatrowe i strefy wyłączone wokół nich |
+| Siatki podziału arkuszowego | arkusze map 1:10 000–1:100 000 w układach 1942, 1965, 1992, GUGiK-80 i WGS-84 |
+| Skorowidze | ortofotomapa, prawdziwa ortofotomapa, LIDAR, NMT i NMPT (KRON86 i EVRF2007), obrazy intensywności, modele siatkowe 3D (mesh) |
+| Paczki danych | BDOT10k (powiat), BDOO (województwo), modele 3D budynków LoD1 i LoD2, modele 3D drzew – gotowe paczki z opendata.geoportal.gov.pl |
 | Usługi powiatowe (EZiUDP) | osnowa (BDSOG), EGiB z punktami granicznymi, użytkami i konturami, RCN, BDOT500 – prosto z usług WFS powiatów |
 
 ### 2. Skąd
@@ -39,11 +44,15 @@ Zaznacz warstwy na liście albo wpisz fragment nazwy w polu wyszukiwania.
 |---|---|
 | **Jednostka** | województwo, powiat, gmina albo obręb – z list albo przez wpisanie kodu TERYT lub nazwy. Lista obrębów gminy pochodzi z ULDK, więc jest aktualna. |
 | **Mapa** | bieżący widok, narysowany prostokąt albo dowolny wielokąt (lewy klik dodaje wierzchołek, prawy klik / dwuklik / Enter kończy, Backspace cofa, Esc anuluje) |
-| **Warstwa** | obiekty warstwy poligonowej (lub tylko zaznaczone); wynik jest przycinany dokładnie do ich kształtu |
+| **Warstwa** | obiekty warstwy – poligony, linie lub punkty (albo tylko zaznaczone), opcjonalnie z **buforem** w metrach, np. działki w pasie 50 m od projektowanej drogi; wynik jest przycinany dokładnie do zakresu |
 | **ID** | lista identyfikatorów, np. działek `146501_1.0001.23`; działają symbole `*` i `?` |
-| **Obręb** | nazwa albo kod obrębu i numery działek |
+| **Działka** | nazwa albo kod obrębu i numer działki – albo **adres** (np. `Warszawa, Wspólna 2`): punkt adresowy z usługi geokodowania GUGiK, identyfikator działki z ULDK, dane z usługi zbiorczej |
+
+**Działka z mapy bez panelu:** ikona ![działka](icons/dzialka_punkt.svg) *Pobierz działkę wskazaną na mapie* na pasku narzędzi włącza narzędzie mapy – każde kliknięcie pobiera działkę w tym miejscu. ULDK podaje tylko jej identyfikator, a dane z pełnymi atrybutami pochodzą z usługi zbiorczej EGiB. Działki trafiają do jednej warstwy (bez powtórzeń), zgodnie z ustawieniami zapisu z kroku 3.
 
 Wybrany zakres podświetla się na mapie, zanim cokolwiek zostanie pobrane. Kod TERYT spoza słownika wtyczki (np. nowy obręb) też działa – sprawdza go granica z PRG.
+
+Pobierane są obiekty leżące w zakresie albo częściowo w nim. Obiekty, które tylko stykają się z granicą – np. sąsiednie gminy z warstwy granic gmin albo działki sąsiadów przy granicy obrębu – są pomijane (z tolerancją 0,5 m, bo granice z PRG i działki z EGiB nie są uzgodnione co do centymetra). W zakładce **Jednostka** można je dołączyć opcją **Dołącz obiekty styczne do granicy**.
 
 ### 3. Jak zapisać
 
@@ -73,6 +82,21 @@ Po wyszukaniu arkuszy w zakresie wszystkie zasięgi pojawiają się na mapie jak
 
 Pod tabelą widać łączny rozmiar wybranych plików. Pliki już obecne w folderze docelowym są pomijane i tylko wczytywane na mapę.
 
+## Paczki danych: BDOT10k, BDOO, modele 3D
+
+Grupa *Paczki danych* działa jak skorowidz: po wybraniu zakresu na mapie pojawiają się powiaty (dla BDOO województwa), które mają z nim część wspólną – dla jednostki z kroku 2 decyduje jej kod TERYT. Zaznaczone paczki są pobierane do wskazanego folderu, zamieniane w tle na **GeoPackage** obok pliku ZIP i wczytywane do podgrupy paczki w grupie *GUGiK*:
+
+| Paczka | Na mapie |
+|---|---|
+| BDOT10k, BDOO | osobna warstwa dla każdej klasy obiektów (np. `OT_BUBD_A`) |
+| Modele 3D budynków (LoD1, LoD2) i drzew | jedna warstwa 3D (MultiPolygonZ) z wysokościami – do widoku 3D QGIS |
+
+Modele 3D GUGiK mają współrzędne zapisane w kolejności wschód–północ, choć nagłówek pliku deklaruje EPSG:2180, a LoD2 – układ złożony z wysokościami nieznany dla QGIS. Wtyczka poprawia oba problemy przy konwersji, więc warstwy trafiają na właściwe miejsce w EPSG:2180. Ponowny wybór tej samej paczki wczytuje gotowy GeoPackage bez pobierania i konwersji.
+
+Uwaga na rozmiar: paczka drzew 3D dla jednego powiatu miejskiego to około 2 GB, a jej konwersja trwa kilkanaście minut. Modele siatkowe 3D (OBJ z teksturami) są tylko zapisywane w folderze – QGIS nie wczytuje plików OBJ jako warstw.
+
+Wyszukiwanie paczek korzysta z usług **OGC API – Features** GUGiK (`ogcapi.geoportal.gov.pl`).
+
 ## Powiatowe usługi WFS (EZiUDP)
 
 Grupa *Usługi powiatowe (EZiUDP)* w kroku 1 pobiera dane z usług WFS zgłoszonych przez powiaty do Ewidencji Zbiorów i Usług Danych Przestrzennych: osnowę poziomą i wysokościową (BDSOG), EGiB (działki, budynki, punkty graniczne oraz użytki gruntowe i kontury klasyfikacyjne – jeśli powiat je udostępnia), RCN i BDOT500. Pola zostają takie, jak podaje powiat.
@@ -83,8 +107,8 @@ Działa to tak samo jak dla usług zbiorczych: zakres wybierasz w kroku 2 (jedno
 
 W *Przyborniku Processing → Pobierz dane GUGiK* są trzy algorytmy do modeli, trybu wsadowego i skryptów:
 
-- **Pobierz dla jednostki (TERYT)**
-- **Pobierz dla zasięgu warstwy**
+- **Pobierz dla jednostki (TERYT)** – z opcjami „Dokładna granica” i „Dołącz obiekty styczne do granicy”; gmina także jako 7 cyfr (`1465011`)
+- **Pobierz dla zasięgu warstwy** – poligony, linie lub punkty, z opcjonalnym buforem [m]
 - **Pobierz według listy identyfikatorów** (z tekstu albo z pola tabeli)
 
 Z wiersza poleceń:
@@ -111,7 +135,7 @@ tools/       budowanie paczki, odświeżanie słownika, tłumaczenia, zapis pró
 QT_QPA_PLATFORM=offscreen python -m pytest tests
 ```
 
-Środowiska QGIS 3.40 i 4.x najprościej postawić z conda-forge, np. `micromamba create -n q4 -c conda-forge qgis pytest requests`.
+Testy przechodzą na QGIS 3.30, 3.34, 3.40 i 4.2. Środowiska najprościej postawić z conda-forge, np. `micromamba create -n q4 -c conda-forge qgis pytest requests`.
 
 **Przed wydaniem:**
 
@@ -126,7 +150,7 @@ Błędy i propozycje: [zgłoszenia na GitHubie](https://github.com/GlownyUrzadGe
 
 ## Historia zmian
 
-Najnowsza wersja: **1.9.19**. Każdą wersję można rozwinąć. W QGIS (*Wtyczki → Zarządzanie wtyczkami*) widać tylko krótkie podsumowanie bieżącego wydania.
+Najnowsza wersja: **1.9.23**. Każdą wersję można rozwinąć. W QGIS (*Wtyczki → Zarządzanie wtyczkami*) widać tylko krótkie podsumowanie bieżącego wydania.
 
 ### Co nowego od 1.3.0
 
@@ -135,18 +159,65 @@ Wersje 1.9.x to praktycznie nowa wtyczka – ta sama nazwa i ustawienia, nowy pa
 | Obszar | Co się zmieniło |
 |---|---|
 | **Panel** | trzy kroki: co pobrać → skąd → jak zapisać; wszystkie pobierania w tle, z anulowaniem i ponawianiem nieudanych zapytań |
-| **Zakres** | jednostka z aktualną listą obrębów z ULDK, widok mapy, prostokąt, dowolny wielokąt, warstwa, lista ID, obręb i numer działki |
+| **Zakres** | jednostka z aktualną listą obrębów z ULDK, widok mapy, prostokąt, dowolny wielokąt, warstwa (także linie i punkty, z buforem), lista ID, obręb i numer działki, adres; działka kliknięciem na mapie |
 | **Pobieranie** | kaflami – bez luk w danych; obiekty pojawiają się na mapie w trakcie pobierania |
 | **Usługi powiatowe** | EZiUDP w tych samych trzech krokach, z użytkami gruntowymi i konturami klasyfikacyjnymi EGiB |
 | **Skorowidze** | arkusze na mapie, wybór kliknięciem, filtry rocznika i typu, rozmiar plików |
 | **Zapis** | warstwy tymczasowe lub GeoPackage, grupa GUGiK, prefiks nazw, osobne warstwy, metadane pobrania |
 | **Processing** | algorytmy dla TERYT, zasięgu warstwy i listy ID |
 | **Język i sieć** | interfejs po polsku i angielsku; proxy z ustawień QGIS |
-| **Wymagania** | QGIS 3.40 LTR lub nowszy, pełna zgodność z QGIS 4 |
+| **Wymagania** | QGIS 3.30 lub nowszy, pełna zgodność z QGIS 4 |
 
 ### 1.9 — nowa wtyczka, droga do 2.0
 
 <details open>
+<summary><b>1.9.23</b> – BDOT10k, siatki arkuszowe, paczki danych i modele 3D</summary>
+
+- **Nowe warstwy WFS:** nowe budynki w BDOT10k (osobno lata 2018–2025), turbiny wiatrowe i strefy wyłączone wokół nich, siatki podziału arkuszowego (9 siatek, 1:10 000–1:100 000)
+- **Nowe skorowidze:** obrazy intensywności (GeoTIFF) i modele siatkowe 3D (ZIP z OBJ – tylko zapis)
+- **Nowa grupa „Paczki danych”** (OGC API – Features): BDOT10k dla powiatu, BDOO dla województwa (2015, 2021–2025), modele 3D budynków LoD1 (2019–2024) i LoD2 (2017), modele 3D drzew (2023). Powiaty i województwa wybiera się na mapie jak arkusze skorowidza; paczka jest zamieniana na GeoPackage i wczytywana – BDOT10k i BDOO z warstwą na klasę obiektów, modele 3D jako jedna warstwa MultiPolygonZ z poprawioną kolejnością osi (LoD1) i układem (LoD2)
+- Pliki paczek mają nazwy z adresu (np. `InneDane_Budynki3D_LOD1_2024_12_1206.zip`) – roczniki i usługi się nie nadpisują
+- **Poprawka:** chwilowy błąd jednego kafla przy pobieraniu wielokątem nie uruchamia już pobierania całego zakresu od nowa (powtórzone obiekty w warstwie); nieudany kafel trafia do „Ponów”
+- **Poprawka:** „Pobierz mimo to” przy dużym pobraniu ponawia też zapytania, które wcześniej się nie udały
+- **Poprawka:** przerwane sprawdzanie obrębów gminy w ULDK kończy się komunikatem (lista ze słownika), a ta sama gmina nie jest sprawdzana dwa razy naraz
+- Nazwy skorowidzów i nowych warstw przetłumaczone na angielski
+
+</details>
+
+<details>
+<summary><b>1.9.22</b> – Działka kliknięciem na mapie i po adresie, bufor wokół linii i punktów</summary>
+
+- **Nowa ikona na pasku narzędzi** „Pobierz działkę wskazaną na mapie” – działa bez otwierania panelu: klik na mapie → identyfikator działki z ULDK (`GetParcelByXY`) → dane z pełnymi atrybutami z usługi zbiorczej EGiB. Narzędzie zostaje aktywne, kolejne działki dopisują się do tej samej warstwy bez powtórzeń, pobrana działka miga na mapie
+- **Działka po adresie:** zakładka *Obręb* nazywa się teraz *Działka* i ma przełącznik „Obręb i numer / Adres”; adres → punkt adresowy z usługi geokodowania GUGiK (UUG) → identyfikator z ULDK → dane z usług zbiorczych (EGiB, RCN). Gdy pasuje kilka adresów, wybiera się właściwy z listy
+- **Zakres „Warstwa”:** także warstwy liniowe i punktowe oraz **bufor w metrach** (zapamiętywany) – np. działki w pasie 50 m od drogi; punkt lub linia bez bufora daje obiekty, które przecina. Dotyczy też usług powiatowych, skorowidzów i algorytmu Processing „Pobierz dla zasięgu warstwy” (parametr `BUFFER`)
+- **Usługi powiatowe:** obiekty przygotowywane w wątku roboczym, w głównym wątku zostaje samo dodanie do warstwy (także do GeoPackage)
+
+</details>
+
+<details>
+<summary><b>1.9.21</b> – Bez obiektów stycznych do granicy, dokładny kształt dużych jednostek</summary>
+
+- **Zakres:** pobierane są obiekty leżące w zakresie lub częściowo w nim; obiekty tylko styczne do granicy (sąsiednie gminy, powiaty i obręby z PRG, działki sąsiadów nachodzące na granicę o ułamki m²) są pomijane – tolerancja 0,5 m. Dotyczy jednostki, wielokąta, warstwy i usług powiatowych
+- **Nowa opcja** „Dołącz obiekty styczne do granicy (np. sąsiednie jednostki)” w zakładce *Jednostka* (zapamiętywana) i w algorytmie Processing „Pobierz dla jednostki (TERYT)”; dla EGiB i RCN pomija wtedy filtr po kodzie TERYT
+- **Poprawka:** „Dokładny kształt jednostki” dla powiatu czy dużej gminy – granica z PRG (tysiące wierzchołków) dawała zapytanie ponad 100 KB, które serwer odrzucał; teraz zapytanie ma najwyżej 100 wierzchołków (otoczka wypukła albo prostokąt), a wynik jest przycinany do granicy. W Processing opcja domyślnie wyłączona
+- **Poprawka:** Processing przyjmuje kod gminy bez podkreślenia (`1465011` = `146501_1`), jak panel
+- Odrzucenie wielokąta przez serwer kodem 4xx (nie tylko komunikatem błędu) przełącza na prostokąt z przycięciem
+- Sieć: ponawianie w jednym miejscu (wcześniej do 12 prób po 180 s przy zawieszonym serwerze), osobny limit 20 s na połączenie, połączenia utrzymywane między zapytaniami – szybsze pobieranie kaflami
+- **Usługi powiatowe:** pusty zakres nie pobiera już całej warstwy powiatu dostawcą WFS QGIS; jedno małe zapytanie sprawdza, czy usługa nie czyta osi BBOX odwrotnie
+- Opis wtyczki: ograniczenia (tylko Polska, internet) i zależności opcjonalne
+
+</details>
+
+<details>
+<summary><b>1.9.20</b> – Działa znowu w QGIS 3.30–3.36</summary>
+
+- **Poprawka:** w QGIS 3.30–3.36 (np. 3.34 LTR) każdy zapis warstwy kończył się błędem „`QgsField()`: arguments did not match any overloaded call … unexpected type 'Type'” – typ pola podawany jest teraz w postaci, którą rozumie dana wersja QGIS (`QVariant` przed 3.38, `QMetaType` od 3.38)
+- **Poprawka:** zakres „Warstwa” w QGIS 3.30–3.32 (filtr warstw poligonowych)
+- Minimalna wersja QGIS: 3.30; testy automatyczne na QGIS 3.30, 3.34, 3.40 i 4.2
+
+</details>
+
+<details>
 <summary><b>1.9.19</b> – Obiekty na mapie w trakcie pobierania</summary>
 
 - Obiekty pojawiają się na mapie w trakcie pobierania: pierwsza porcja od razu, kolejne co ok. 2 s (obiekty przygotowywane w tle, w głównym wątku tylko dopisanie); usługi powiatowe – każda gotowa warstwa od razu
